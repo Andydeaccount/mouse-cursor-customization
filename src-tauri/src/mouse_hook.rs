@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use tauri::{Emitter, Manager};
 
-use crate::state_machine::{MouseState, StateMachine};
+use crate::state_machine::{CursorShape, MouseState, StateMachine};
 
 /// 光标形状轮询周期：30Hz ≈ 33ms。
 const CURSOR_POLL_INTERVAL_MS: u64 = 33;
@@ -30,8 +30,10 @@ const CURSOR_OFFSET_Y: f64 = 16.0;
 /// 所有线程共享的可变状态。
 struct SharedState {
     machine: StateMachine,
-    /// 最近一次 mouse_move 的物理像素坐标（用于状态 emit 时附带位置）。
-    last_pos: (f64, f64),
+    /// 最近一次 mouse_move 的物理像素坐标（用于状态 emit 时附带位置）；
+    /// None 表示尚未收到首个 move——该阶段的状态一律不对外发送，
+    /// 避免「初始态 Idle@(0,0)」幽灵帧出现在前端。
+    last_pos: Option<(f64, f64)>,
     /// 最近一次发送给前端的状态；只有变化才 emit。
     last_sent_state: Option<MouseState>,
 }
@@ -40,7 +42,7 @@ impl SharedState {
     fn new(idle_timeout_secs: u64) -> Self {
         Self {
             machine: StateMachine::new(idle_timeout_secs),
-            last_pos: (0.0, 0.0),
+            last_pos: None,
             last_sent_state: None,
         }
     }
@@ -52,22 +54,41 @@ fn now_ms_since(start: Instant) -> u128 {
     start.elapsed().as_millis()
 }
 
-/// 状态变化时推送事件给前端并打日志。
-fn notify_if_changed(app: &tauri::AppHandle, shared: &mut SharedState) {
+/// 状态变化时需要对外投递的信息。
+struct StateNotification {
+    state: MouseState,
+    x: f64,
+    y: f64,
+}
+
+/// 【锁内】检查状态是否变化；变化则收集通知数据并记录已发送。
+///
+/// 注意：此函数只做纯内存操作，**绝不**在此做 println/emit——
+/// 它会被 WH_MOUSE_LL 回调线程调用，Windows 对低级钩子回调有
+/// 超时限制（约 300ms 未返回即强制摘钩），任何阻塞都可能导致全局监听消失。
+fn collect_if_changed(shared: &mut SharedState) -> Option<StateNotification> {
     let new_state = shared.machine.state;
     if shared.last_sent_state == Some(new_state) {
-        return; // 只有状态改变才 emit，避免每个 move 事件都发
+        return None; // 只有状态改变才 emit，避免每个 move 事件都发
     }
+    let (x, y) = shared.last_pos?;
     shared.last_sent_state = Some(new_state);
-    let (x, y) = shared.last_pos;
+    Some(StateNotification { state: new_state, x, y })
+}
+
+/// 【锁外】把状态变化投递给前端（println + tauri emit）。
+///
+/// 必须在释放共享锁之后调用：emit 涉及 IPC、println 涉及 stdout 锁，
+/// 两者耗时不可控，不能占用钩子回调持有的锁。
+fn deliver_notification(app: &tauri::AppHandle, n: &StateNotification) {
     println!(
         "[lzy-mouse] state -> {:?} at ({:.0}, {:.0})",
-        new_state, x, y
+        n.state, n.x, n.y
     );
     let payload = serde_json::json!({
-        "state": format!("{:?}", new_state),
-        "x": x,
-        "y": y,
+        "state": format!("{:?}", n.state),
+        "x": n.x,
+        "y": n.y,
     });
     if let Err(e) = app.emit("mouse-state", payload) {
         eprintln!("[lzy-mouse] emit mouse-state failed: {e}");
@@ -137,13 +158,17 @@ pub fn start(app_handle: tauri::AppHandle) {
     }
 
     // ---- 光标轮询 + tick 线程 ----
+    // 必须复用与 hook 线程相同的 epoch：state_machine 记录的是 hook 线程
+    // 时钟下的时间戳，poll 线程若自建更晚的 epoch，其 now_ms 可能小于
+    // 已记录的时间戳 → tick 的非 saturating 减法下溢（debug panic /
+    // release 假超时）。
     #[cfg(target_os = "windows")]
     {
         let app = app_handle.clone();
         let shared = shared.clone();
         std::thread::Builder::new()
             .name("lzy-cursor-poll".into())
-            .spawn(move || cursor_poll_loop(app, shared))
+            .spawn(move || cursor_poll_loop(app, shared, epoch))
             .expect("failed to spawn cursor poll thread");
     }
     #[cfg(target_os = "macos")]
@@ -151,11 +176,9 @@ pub fn start(app_handle: tauri::AppHandle) {
         // macOS 光标检测占位（NSCursor 实机验证时补全）；
         // 仅启动纯 tick 驱动，形状恒为 Unknown。
         let app = app_handle;
-        let shared = shared.clone();
-        let _ = shared;
         std::thread::Builder::new()
             .name("lzy-tick".into())
-            .spawn(move || macos_tick_loop(app, shared))
+            .spawn(move || macos_tick_loop(app, shared, epoch))
             .expect("failed to spawn tick thread");
     }
 }
@@ -173,26 +196,29 @@ fn handle_rdev_event(
     let now = now_ms_since(epoch);
     match event.event_type {
         rdev::EventType::MouseMove { x, y } => {
-            // 计算与上次坐标的距离供 Drag 判定。
-            let distance = {
+            // 单次加锁完成：Drag 距离计算 + last_pos 更新 + 状态机推进。
+            let notification = {
                 let mut guard = match shared.lock() {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
                 };
-                let dx = x - guard.last_pos.0;
-                let dy = y - guard.last_pos.1;
-                let dist = (dx * dx + dy * dy).sqrt();
-                guard.last_pos = (x, y);
-                dist
+                // 计算与上次坐标的距离供 Drag 判定。
+                let distance = match guard.last_pos {
+                    Some((lx, ly)) => {
+                        let dx = x - lx;
+                        let dy = y - ly;
+                        (dx * dx + dy * dy).sqrt()
+                    }
+                    None => 0.0,
+                };
+                guard.last_pos = Some((x, y));
+                guard.machine.on_mouse_move(now, distance);
+                collect_if_changed(&mut guard)
             };
             sync_window(app, x, y);
-
-            let mut guard = match shared.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            guard.machine.on_mouse_move(now, distance);
-            notify_if_changed(app, &mut guard);
+            if let Some(n) = notification {
+                deliver_notification(app, &n);
+            }
         }
         rdev::EventType::ButtonPress(button) => {
             if matches!(button, rdev::Button::Left | rdev::Button::Right) {
@@ -201,16 +227,29 @@ fn handle_rdev_event(
                     Err(p) => p.into_inner(),
                 };
                 guard.machine.on_mouse_press();
-                notify_if_changed(app, &mut guard);
+                let n = collect_if_changed(&mut guard);
+                drop(guard);
+                if let Some(n) = n {
+                    deliver_notification(app, &n);
+                }
             }
         }
-        rdev::EventType::ButtonRelease(_button) => {
-            let mut guard = match shared.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            guard.machine.on_mouse_release(now);
-            notify_if_changed(app, &mut guard);
+        rdev::EventType::ButtonRelease(button) => {
+            // 与 press 相同的按钮过滤：中键/X 键不参与抓取语义，
+            // 忽略其 release 以保持 press/release 配对对称
+            // （否则中键松开会误触发 touch 唤醒 Sleep / 恢复计时）。
+            if matches!(button, rdev::Button::Left | rdev::Button::Right) {
+                let mut guard = match shared.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                guard.machine.on_mouse_release(now);
+                let n = collect_if_changed(&mut guard);
+                drop(guard);
+                if let Some(n) = n {
+                    deliver_notification(app, &n);
+                }
+            }
         }
         rdev::EventType::Wheel { .. } => {
             let mut guard = match shared.lock() {
@@ -218,7 +257,11 @@ fn handle_rdev_event(
                 Err(p) => p.into_inner(),
             };
             guard.machine.on_scroll(now);
-            notify_if_changed(app, &mut guard);
+            let n = collect_if_changed(&mut guard);
+            drop(guard);
+            if let Some(n) = n {
+                deliver_notification(app, &n);
+            }
         }
         _ => {}
     }
@@ -315,16 +358,41 @@ mod win_cursor {
 }
 
 #[cfg(target_os = "windows")]
-fn cursor_poll_loop(app: tauri::AppHandle, shared: std::sync::Arc<Mutex<SharedState>>) {
-    let epoch = Instant::now();
+fn cursor_poll_loop(
+    app: tauri::AppHandle,
+    shared: std::sync::Arc<Mutex<SharedState>>,
+    epoch: Instant,
+) {
     let handles = win_cursor::CursorHandles::load();
+    // 上次喂给状态机的光标形状。轮询线程缓存它，仅当形状真正变化时才调
+    // on_cursor_shape：否则 Sleep 态会被 30Hz 的同形状事件反复唤醒又入睡
+    // （on_cursor_shape 不刷新活跃计时 → 同一轮 tick 立即打回 Sleep），
+    // 每次唤醒+入睡各 emit 一条事件，造成 Idle/Sleep 双向刷屏。
+    let mut last_fed_shape: Option<CursorShape> = None;
 
     loop {
-        // 1. 光标形状 → 状态机
+        // 1. 光标形状 → 状态机（形状未变化时跳过）
         if let Some(shape) = win_cursor::poll(&handles) {
-            let mut guard = lock(&shared);
-            guard.machine.on_cursor_shape(shape);
-            notify_if_changed(&app, &mut guard);
+            if last_fed_shape != Some(shape) {
+                let mut guard = lock(&shared);
+                // Sleep 只能被真实输入（move/press/scroll）唤醒——那些路径
+                // 都会 touch() 刷新活跃计时。光标静止时系统光标仍可能在
+                // Arrow/Hand 等之间"闪变"（悬停动画、无边框窗口热点切换），
+                // 若放行会把刚入睡的状态立即唤醒，再被同轮 tick 打回 Sleep，
+                // 循环刷屏。因此 Sleep 期间仅放行 Busy/Wait（最高优先级），
+                // 其余形状不喂、也不更新 last_fed_shape——醒后首帧如实喂入。
+                let feed = guard.machine.state != MouseState::Sleep
+                    || matches!(shape, CursorShape::Busy | CursorShape::Wait);
+                if feed {
+                    last_fed_shape = Some(shape);
+                    guard.machine.on_cursor_shape(shape);
+                }
+                let notification = collect_if_changed(&mut guard);
+                drop(guard);
+                if let Some(n) = notification {
+                    deliver_notification(&app, &n);
+                }
+            }
         }
 
         // 2. tick：滚动静默退出 + 闲置入睡（100ms 粒度）
@@ -339,8 +407,11 @@ fn cursor_poll_loop(app: tauri::AppHandle, shared: std::sync::Arc<Mutex<SharedSt
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
-fn macos_tick_loop(app: tauri::AppHandle, shared: std::sync::Arc<Mutex<SharedState>>) {
-    let epoch = Instant::now();
+fn macos_tick_loop(
+    app: tauri::AppHandle,
+    shared: std::sync::Arc<Mutex<SharedState>>,
+    epoch: Instant,
+) {
     loop {
         run_tick(&app, &shared, epoch);
         std::thread::sleep(std::time::Duration::from_millis(TICK_INTERVAL_MS));
@@ -359,7 +430,11 @@ fn run_tick(
     let now = now_ms_since(epoch);
     let mut guard = lock(shared);
     guard.machine.tick(now);
-    notify_if_changed(app, &mut guard);
+    let n = collect_if_changed(&mut guard);
+    drop(guard);
+    if let Some(n) = n {
+        deliver_notification(app, &n);
+    }
 }
 
 /// Mutex 中毒时直接取内部数据：状态机逻辑不会 panic 出锁，
