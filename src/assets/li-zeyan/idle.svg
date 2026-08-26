@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 160 160">
+  <!-- 占位素材：用户用同名 PNG（如 idle.png）替换后，仅需同步修改 src/assets/li-zeyan/sprites.ts -->
+  <circle cx="80" cy="70" r="50" fill="#79B8FF"/>
+  <circle cx="62" cy="54" r="14" fill="#ffffff" opacity="0.35"/>
+  <text x="80" y="147" text-anchor="middle"
+        font-family="'Segoe UI', 'Microsoft YaHei', sans-serif"
+        font-size="14" font-weight="600" fill="#3b82c4">Idle</text>
+</svg>
