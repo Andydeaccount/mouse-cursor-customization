@@ -52,6 +52,16 @@ pub fn run() {
                 }
             }
 
+            // 素材自检：启动时检查 src/assets/li-zeyan/ 下 8 张 PNG 是否存在。
+            let missing = mouse_hook::missing_assets();
+            if !missing.is_empty() {
+                let list = missing.join(", ");
+                eprintln!("[lzy-mouse] missing assets: {list}");
+                if let Some(tray) = handle.tray_by_id("lzy-main") {
+                    let _ = tray.set_tooltip(Some(format!("缺失素材: {list}")));
+                }
+            }
+
             // 全局鼠标钩子：等窗口就绪后再启动。
             mouse_hook::start(handle.clone());
             Ok(())

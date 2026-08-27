@@ -29,6 +29,7 @@ const fallbackLabelEl = fallbackLabel;
 
 let currentState: SpriteState | null = null;
 let fallbackVisible = false;
+let lastSeenSeq = -1;
 
 /** 显示兜底占位并标注状态名。 */
 function showFallback(state: SpriteState): void {
@@ -96,13 +97,20 @@ async function init(): Promise<void> {
   // 先渲染 Idle 图，事件到达前页面不至于空白。
   applyState("Idle");
 
-  await listen<{ state: string; x: number; y: number }>("mouse-state", (event) => {
-    const raw = event.payload.state as SpriteState;
-    if (raw in SPRITES) {
-      applyState(raw);
-    } else {
-      console.warn(`[lzy-mouse] unknown mouse-state payload: ${event.payload.state}`);
+  await listen<{ state: string; x: number; y: number; seq?: number }>("mouse-state", (event) => {
+    const { state: raw, seq } = event.payload;
+    if (!Object.hasOwn(SPRITES, raw)) {
+      console.warn(`[lzy-mouse] unknown mouse-state payload: ${raw}`);
+      return;
     }
+    if (seq !== undefined) {
+      if (seq < lastSeenSeq) {
+        console.warn(`[lzy-mouse] dropping stale mouse-state seq=${seq} < ${lastSeenSeq}`);
+        return;
+      }
+      lastSeenSeq = seq;
+    }
+    applyState(raw as SpriteState);
   });
 
   // Task 5 的设置面板才会 emit；监听逻辑先行就位

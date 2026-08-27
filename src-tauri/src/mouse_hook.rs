@@ -1,21 +1,32 @@
 // 全局鼠标监听 + 光标形状检测 + 零延迟窗口同步。
 //
-// 架构（见 task-3 简报）：
-// - rdev 全局钩子线程：低级鼠标钩子回调里更新共享状态机 + 同步窗口位置。
-//   Windows 上 rdev 用 WH_MOUSE_LL 低级钩子，坐标为**物理像素**（屏幕坐标系，
-//   不受进程 DPI 感知影响——tao 已声明 PerMonitorV2 感知，与钩子坐标一致）。
-// - 光标形状轮询线程：30Hz GetCursorInfo 取 hCursor 与标准光标句柄比对；
-//   同时承担 tick（100ms 粒度）驱动滚动退出/闲置入睡。
+// Windows：使用原生 WH_MOUSE_LL 低级鼠标钩子（语义与 rdev 等价），
+// 原因：rdev::listen 内部是 GetMessageA 死循环，没有公开 API 安全终止，
+// 看门狗触发时无法干净重建。本模块自己维护钩子的安装/卸载/重启。
+// macOS：仍用 rdev 做基础事件源（无光标形状检测），无看门狗。
 //
-// 零延迟路径：mouse_move 回调内直接 set_position，不做节流合并
-// （Task 3 简报决策：先直接调，实测卡顿再优化）。
+// 零延迟路径：mouse_move 回调内直接 set_position，不做节流合并。
 
-use std::sync::Mutex;
-use std::time::Instant;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tauri::{Emitter, Manager};
 
 use crate::state_machine::{CursorShape, MouseState, StateMachine};
+
+#[cfg(target_os = "windows")]
+use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+#[cfg(target_os = "windows")]
+use windows::Win32::System::Threading::GetCurrentThreadId;
+#[cfg(target_os = "windows")]
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, MSG, MSLLHOOKSTRUCT,
+    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+};
 
 /// 光标形状轮询周期：30Hz ≈ 33ms。
 const CURSOR_POLL_INTERVAL_MS: u64 = 33;
@@ -23,24 +34,37 @@ const CURSOR_POLL_INTERVAL_MS: u64 = 33;
 #[cfg(target_os = "macos")]
 const TICK_INTERVAL_MS: u64 = 100;
 /// Q 版形象相对光标热点的偏移（物理像素）：右下角 (+16, +16)。
-/// 使 Q 版出现在箭头指针的右下方，不遮挡热点本身。
 const CURSOR_OFFSET_X: f64 = 16.0;
 const CURSOR_OFFSET_Y: f64 = 16.0;
+
+/// 看门狗检查周期（秒）。
+const WATCHDOG_INTERVAL_SECS: u64 = 30;
+/// 看门狗触发阈值（秒）：超过此时间未收到任何钩子事件且系统鼠标实际在动，
+/// 才判定钩子可能卡死并尝试重建。保守设置，宁可漏报也不误触发。
+const WATCHDOG_STALL_SECS: u64 = 60;
+/// 连续重建失败后的最大重试次数；超过则放弃，避免无限循环。
+const WATCHDOG_MAX_RETRIES: u32 = 3;
+
+/// 全局「是否需要重建鼠标钩子」。由看门狗设置、钩子线程读取。
+static NEED_REHOOK: AtomicBool = AtomicBool::new(false);
+/// 看门狗是否已给出放弃信号（连续失败过）。
+static WATCHDOG_GAVE_UP: AtomicBool = AtomicBool::new(false);
+/// 当前已完成的重建次数（调试用）。
+static REHOOK_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// 事件序号，保证前端丢弃乱序/重复 payload。
+static EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+/// 最近收到钩子事件的时间戳（毫秒 since epoch），0 表示尚未收到。
+static LAST_HOOK_EVENT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// 所有线程共享的可变状态。
 struct SharedState {
     machine: StateMachine,
     /// 最近一次真实输入（move/press/release/scroll）的时间戳。
-    /// Task 5 起闲置入睡改由本模块门控（见 run_tick），
-    /// 这里镜像一份「最后活跃时刻」用于超时判定——
-    /// 状态机自身的 last_activity_ms 是私有的，不便读取；
-    /// 且本镜像只统计真实输入，与 state_machine::touch 的语义一致
-    /// （on_cursor_shape 不刷新活跃计时，也不应推迟入睡）。
-    /// None 表示尚未收到首个输入——与幽灵帧同理，不参与入睡判定。
+    /// 用于托盘动态阈值下的闲置入睡判定。
     last_input_ms: Option<u128>,
-    /// 最近一次 mouse_move 的物理像素坐标（用于状态 emit 时附带位置）；
-    /// None 表示尚未收到首个 move——该阶段的状态一律不对外发送，
-    /// 避免「初始态 Idle@(0,0)」幽灵帧出现在前端。
+    /// 最近一次 mouse_move 的物理像素坐标；None 表示尚未收到首个 move，
+    /// 该阶段的状态一律不对外发送，避免「初始态 Idle@(0,0)」幽灵帧。
     last_pos: Option<(f64, f64)>,
     /// 最近一次发送给前端的状态；只有变化才 emit。
     last_sent_state: Option<MouseState>,
@@ -49,9 +73,7 @@ struct SharedState {
 impl SharedState {
     fn new() -> Self {
         Self {
-            // 内建入睡停用（timeout=0）：阈值由托盘动态可变，
-            // 入睡改在本模块 run_tick 里按 tray::idle_timeout_ms() 判定。
-            // state_machine.rs 一行未动，28 个既有测试全部保留原语义。
+            // 状态机内置入睡停用（timeout=0）；入睡改在 run_tick 里按托盘阈值判定。
             machine: StateMachine::new(0),
             last_input_ms: None,
             last_pos: None,
@@ -59,9 +81,6 @@ impl SharedState {
         }
     }
 
-    /// 真实输入发生时调用：刷新共享活跃时间戳并唤醒 Sleep
-    /// （对齐 state_machine::touch 的语义；move/press/release/scroll
-    /// 本身就会调机器的 touch，这里只维护本模块的镜像）。
     fn note_input(&mut self, now_ms: u128) {
         self.last_input_ms = Some(now_ms);
     }
@@ -100,14 +119,16 @@ fn collect_if_changed(shared: &mut SharedState) -> Option<StateNotification> {
 /// 必须在释放共享锁之后调用：emit 涉及 IPC、println 涉及 stdout 锁，
 /// 两者耗时不可控，不能占用钩子回调持有的锁。
 fn deliver_notification(app: &tauri::AppHandle, n: &StateNotification) {
+    let seq = EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
     println!(
-        "[lzy-mouse] state -> {:?} at ({:.0}, {:.0})",
+        "[lzy-mouse] state -> {:?} at ({:.0}, {:.0}) seq={seq}",
         n.state, n.x, n.y
     );
     let payload = serde_json::json!({
         "state": format!("{:?}", n.state),
         "x": n.x,
         "y": n.y,
+        "seq": seq,
     });
     if let Err(e) = app.emit("mouse-state", payload) {
         eprintln!("[lzy-mouse] emit mouse-state failed: {e}");
@@ -115,15 +136,14 @@ fn deliver_notification(app: &tauri::AppHandle, n: &StateNotification) {
 }
 
 // ---------------------------------------------------------------------------
-// 窗口位置换算
+// 窗口位置换算 + 屏幕边缘 clamp
 // ---------------------------------------------------------------------------
 
-/// 屏幕物理坐标 → 窗口目标位置（物理像素）。
+/// 屏幕物理坐标 → 窗口目标位置（物理像素），并 clamp 到当前显示器内。
 ///
 /// 每个显示器缩放系数可能不同（PerMonitorV2）：
 /// 先按点查询鼠标所在显示器拿它的 scale_factor，再放大逻辑偏移。
-/// 简报中「rdev 给逻辑像素需乘缩放」经查证不成立（rdev 走 WH_MOUSE_LL 物理坐标），
-/// 因此只对偏移量做缩放换算，坐标原样使用。
+/// rdev 走 WH_MOUSE_LL 物理坐标，因此坐标原样使用，只对偏移量做缩放。
 fn window_position_for(
     app: &tauri::AppHandle,
     x: f64,
@@ -133,7 +153,29 @@ fn window_position_for(
         .get_webview_window("main")
         .ok_or_else(|| "main window not found".to_string())?;
 
-    // 找到光标所在显示器 → 该显示器的 scale_factor；失败退回窗口自身系数。
+    let monitor = window
+        .monitor_from_point(x, y)
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+        .or_else(|| window.current_monitor().ok().flatten());
+
+    let (mon_left, mon_top, mon_right, mon_bottom) = match monitor {
+        Some(m) => {
+            let pos = m.position();
+            let size = m.size();
+            let right = pos.x + size.width as i32;
+            let bottom = pos.y + size.height as i32;
+            // 防御：如果 OS 返回异常尺寸，至少允许在无限大坐标系里放置。
+            if right <= pos.x || bottom <= pos.y {
+                (i32::MIN, i32::MIN, i32::MAX, i32::MAX)
+            } else {
+                (pos.x, pos.y, right, bottom)
+            }
+        }
+        None => (i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+    };
+
     let scale: f64 = window
         .monitor_from_point(x, y)
         .ok()
@@ -142,10 +184,39 @@ fn window_position_for(
         .or_else(|| window.scale_factor().ok())
         .unwrap_or(1.0);
 
+    let ww = window.outer_size().map(|s| s.width as i32).unwrap_or(160);
+    let wh = window.outer_size().map(|s| s.height as i32).unwrap_or(160);
+
+    let raw_x = x + CURSOR_OFFSET_X * scale;
+    let raw_y = y + CURSOR_OFFSET_Y * scale;
+
+    // clamp 目标窗口完整落在显示器内；窗口比显示器大时贴左上。
+    let min_x = mon_left.min(mon_right - ww);
+    let max_x = mon_right - ww;
+    let min_y = mon_top.min(mon_bottom - wh);
+    let max_y = mon_bottom - wh;
+
+    let clamped_x = raw_x.clamp(min_x as f64, max_x as f64);
+    let clamped_y = raw_y.clamp(min_y as f64, max_y as f64);
+
     Ok(tauri::PhysicalPosition::new(
-        (x + CURSOR_OFFSET_X * scale).round() as i32,
-        (y + CURSOR_OFFSET_Y * scale).round() as i32,
+        clamped_x.round() as i32,
+        clamped_y.round() as i32,
     ))
+}
+
+/// 零延迟窗口跟随：move 回调内直接 set_position。
+fn sync_window(app: &tauri::AppHandle, x: f64, y: f64) {
+    if let Some(window) = app.get_webview_window("main") {
+        match window_position_for(app, x, y) {
+            Ok(pos) => {
+                if let Err(e) = window.set_position(pos) {
+                    eprintln!("[lzy-mouse] set_position failed: {e}");
+                }
+            }
+            Err(e) => eprintln!("[lzy-mouse] position calc failed: {e}"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -154,57 +225,342 @@ fn window_position_for(
 
 pub fn start(app_handle: tauri::AppHandle) {
     let epoch = Instant::now();
-
     let shared = std::sync::Arc::new(Mutex::new(SharedState::new()));
 
-    // ---- rdev 全局钩子线程 ----
-    {
-        let app = app_handle.clone();
-        let shared = shared.clone();
-        let hook_epoch = epoch;
-        std::thread::Builder::new()
-            .name("lzy-rdev-hook".into())
-            .spawn(move || {
-                let result = rdev::listen(move |event: rdev::Event| {
-                    handle_rdev_event(&app, &shared, hook_epoch, event);
-                });
-                if let Err(e) = result {
-                    eprintln!("[lzy-mouse] rdev listen failed: {e:?}");
-                }
-            })
-            .expect("failed to spawn rdev hook thread");
-    }
-
-    // ---- 光标轮询 + tick 线程 ----
-    // 必须复用与 hook 线程相同的 epoch：state_machine 记录的是 hook 线程
-    // 时钟下的时间戳，poll 线程若自建更晚的 epoch，其 now_ms 可能小于
-    // 已记录的时间戳 → tick 的非 saturating 减法下溢（debug panic /
-    // release 假超时）。
     #[cfg(target_os = "windows")]
     {
         let app = app_handle.clone();
-        let shared = shared.clone();
+        let hook_shared = shared.clone();
+        let hook_epoch = epoch;
+        std::thread::Builder::new()
+            .name("lzy-mouse-hook".into())
+            .spawn(move || windows_hook_loop(app, hook_shared, hook_epoch))
+            .expect("failed to spawn mouse hook thread");
+
+        spawn_watchdog(app_handle.clone(), epoch);
+
+        let poll_app = app_handle;
+        let poll_shared = shared;
+        let poll_epoch = epoch;
         std::thread::Builder::new()
             .name("lzy-cursor-poll".into())
-            .spawn(move || cursor_poll_loop(app, shared, epoch))
+            .spawn(move || cursor_poll_loop(poll_app, poll_shared, poll_epoch))
             .expect("failed to spawn cursor poll thread");
     }
+
     #[cfg(target_os = "macos")]
     {
-        // macOS 光标检测占位（NSCursor 实机验证时补全）；
-        // 仅启动纯 tick 驱动，形状恒为 Unknown。
-        let app = app_handle;
+        let app = app_handle.clone();
+        let hook_shared = shared.clone();
+        let hook_epoch = epoch;
+        std::thread::Builder::new()
+            .name("lzy-rdev-hook".into())
+            .spawn(move || rdev_listen_wrapper(app, hook_shared, hook_epoch))
+            .expect("failed to spawn rdev hook thread");
+
+        let tick_app = app_handle;
+        let tick_shared = shared;
+        let tick_epoch = epoch;
         std::thread::Builder::new()
             .name("lzy-tick".into())
-            .spawn(move || macos_tick_loop(app, shared, epoch))
+            .spawn(move || macos_tick_loop(tick_app, tick_shared, tick_epoch))
             .expect("failed to spawn tick thread");
     }
 }
 
 // ---------------------------------------------------------------------------
-// rdev 事件处理（在钩子回调线程上执行，保持轻量）
+// Windows 原生低级鼠标钩子
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+struct HookState {
+    hhook: HHOOK,
+    thread_id: u32,
+}
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for HookState {}
+
+#[cfg(target_os = "windows")]
+static CURRENT_HOOK: std::sync::Mutex<Option<HookState>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "windows")]
+struct HookContext {
+    app: tauri::AppHandle,
+    shared: Arc<Mutex<SharedState>>,
+    epoch: Instant,
+}
+
+#[cfg(target_os = "windows")]
+thread_local! {
+    static HOOK_CTX: RefCell<Option<HookContext>> = const { RefCell::new(None) };
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug)]
+enum MouseAction {
+    Move,
+    LeftPress,
+    LeftRelease,
+    RightPress,
+    RightRelease,
+    Wheel,
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn raw_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        HOOK_CTX.with(|ctx| {
+            if let Some(ref ctx) = *ctx.borrow() {
+                let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                if let Some(action) = parse_mouse_msg(wparam.0 as u32) {
+                    handle_hook_event(
+                        &ctx.app,
+                        &ctx.shared,
+                        ctx.epoch,
+                        action,
+                        info.pt.x as f64,
+                        info.pt.y as f64,
+                    );
+                }
+            }
+        });
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+#[cfg(target_os = "windows")]
+fn parse_mouse_msg(msg: u32) -> Option<MouseAction> {
+    match msg {
+        WM_MOUSEMOVE => Some(MouseAction::Move),
+        WM_LBUTTONDOWN => Some(MouseAction::LeftPress),
+        WM_LBUTTONUP => Some(MouseAction::LeftRelease),
+        WM_RBUTTONDOWN => Some(MouseAction::RightPress),
+        WM_RBUTTONUP => Some(MouseAction::RightRelease),
+        WM_MOUSEWHEEL => Some(MouseAction::Wheel),
+        // 中键 / X 键不参与核心状态语义，忽略以保持 press/release 对称。
+        WM_MBUTTONDOWN | WM_MBUTTONUP => None,
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_hook_loop(app: tauri::AppHandle, shared: Arc<Mutex<SharedState>>, epoch: Instant) {
+    let mut retry = 0u32;
+    loop {
+        if WATCHDOG_GAVE_UP.load(Ordering::Relaxed) {
+            break;
+        }
+        if retry > WATCHDOG_MAX_RETRIES {
+            eprintln!("[lzy-mouse] hook watchdog gave up after {retry} retries");
+            WATCHDOG_GAVE_UP.store(true, Ordering::Relaxed);
+            break;
+        }
+
+        HOOK_CTX.with(|ctx| {
+            ctx.borrow_mut().replace(HookContext {
+                app: app.clone(),
+                shared: shared.clone(),
+                epoch,
+            });
+        });
+
+        unsafe {
+            let hhook = match SetWindowsHookExW(WH_MOUSE_LL, Some(raw_hook_proc), None, 0) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("[lzy-mouse] SetWindowsHookExW failed: {e}");
+                    HOOK_CTX.with(|ctx| { ctx.borrow_mut().take(); });
+                    std::thread::sleep(Duration::from_secs(5));
+                    retry += 1;
+                    continue;
+                }
+            };
+
+            let thread_id = GetCurrentThreadId();
+            if let Ok(mut guard) = CURRENT_HOOK.lock() {
+                guard.replace(HookState { hhook, thread_id });
+            }
+
+            LAST_HOOK_EVENT_MS.store(now_ms_since(epoch) as u64, Ordering::Relaxed);
+            println!("[lzy-mouse] WH_MOUSE_LL installed (tid={thread_id}, retry={retry})");
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                if msg.message == WM_QUIT {
+                    break;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            // WM_QUIT 收到：卸载钩子，清掉 thread-local 上下文。
+            let _ = UnhookWindowsHookEx(hhook);
+            if let Ok(mut guard) = CURRENT_HOOK.lock() {
+                guard.take();
+            }
+            HOOK_CTX.with(|ctx| { ctx.borrow_mut().take(); });
+            println!("[lzy-mouse] WH_MOUSE_LL unhooked");
+        }
+
+        if NEED_REHOOK.swap(false, Ordering::Relaxed) {
+            retry += 1;
+            REHOOK_COUNT.fetch_add(1, Ordering::Relaxed);
+            println!("[lzy-mouse] rehooking (retry={retry})");
+            continue;
+        }
+
+        // 非预期退出且没有看门狗请求。
+        eprintln!("[lzy-mouse] hook loop exited without rehook request");
+        break;
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn handle_hook_event(
+    app: &tauri::AppHandle,
+    shared: &Arc<Mutex<SharedState>>,
+    epoch: Instant,
+    action: MouseAction,
+    x: f64,
+    y: f64,
+) {
+    LAST_HOOK_EVENT_MS.store(now_ms_since(epoch) as u64, Ordering::Relaxed);
+    let now = now_ms_since(epoch);
+
+    let notification = match action {
+        MouseAction::Move => {
+            let n = {
+                let mut guard = lock(shared);
+                let distance = match guard.last_pos {
+                    Some((lx, ly)) => ((x - lx).powi(2) + (y - ly).powi(2)).sqrt(),
+                    None => 0.0,
+                };
+                guard.last_pos = Some((x, y));
+                guard.note_input(now);
+                guard.machine.on_mouse_move(now, distance);
+                collect_if_changed(&mut guard)
+            };
+            sync_window(app, x, y);
+            n
+        }
+        MouseAction::LeftPress | MouseAction::RightPress => {
+            let mut guard = lock(shared);
+            guard.note_input(now);
+            guard.machine.on_mouse_press();
+            collect_if_changed(&mut guard)
+        }
+        MouseAction::LeftRelease | MouseAction::RightRelease => {
+            let mut guard = lock(shared);
+            guard.note_input(now);
+            guard.machine.on_mouse_release(now);
+            collect_if_changed(&mut guard)
+        }
+        MouseAction::Wheel => {
+            let mut guard = lock(shared);
+            guard.note_input(now);
+            guard.machine.on_scroll(now);
+            collect_if_changed(&mut guard)
+        }
+    };
+
+    if let Some(n) = notification {
+        deliver_notification(app, &n);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn stop_current_hook() {
+    let state = match CURRENT_HOOK.lock() {
+        Ok(g) => *g,
+        Err(p) => *p.into_inner(),
+    };
+    if let Some(hs) = state {
+        unsafe {
+            let _ = UnhookWindowsHookEx(hs.hhook);
+            let _ = PostThreadMessageW(hs.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        println!("[lzy-mouse] watchdog requested hook stop (tid={})", hs.thread_id);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_watchdog(_app: tauri::AppHandle, epoch: Instant) {
+    std::thread::Builder::new()
+        .name("lzy-hook-watchdog".into())
+        .spawn(move || {
+            let mut last_pos: Option<(i32, i32)> = None;
+
+            loop {
+                std::thread::sleep(Duration::from_secs(WATCHDOG_INTERVAL_SECS));
+                if WATCHDOG_GAVE_UP.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let mut pt = POINT { x: 0, y: 0 };
+                let cursor_ok = unsafe { GetCursorPos(&mut pt).is_ok() };
+                let now = now_ms_since(epoch);
+                let last_event = LAST_HOOK_EVENT_MS.load(Ordering::Relaxed) as u128;
+
+                let mut moved = false;
+                if cursor_ok {
+                    if let Some((lx, ly)) = last_pos {
+                        let dx = pt.x - lx;
+                        let dy = pt.y - ly;
+                        if dx != 0 || dy != 0 {
+                            moved = true;
+                        }
+                    }
+                    last_pos = Some((pt.x, pt.y));
+                }
+
+                let stall = if last_event == 0 {
+                    0
+                } else {
+                    now.saturating_sub(last_event)
+                };
+                println!(
+                    "[lzy-mouse] watchdog: stall={stall}ms moved={moved} cursor_ok={cursor_ok}"
+                );
+
+                // 保守触发：确有事件流、已卡死阈值、且系统光标在看门狗周期内实际移动过。
+                if last_event != 0
+                    && stall >= (WATCHDOG_STALL_SECS * 1000) as u128
+                    && moved
+                {
+                    eprintln!("[lzy-mouse] watchdog: hook appears stalled, requesting rehook");
+                    NEED_REHOOK.store(true, Ordering::Relaxed);
+                    stop_current_hook();
+                }
+            }
+        })
+        .expect("failed to spawn hook watchdog thread");
+}
+
+// ---------------------------------------------------------------------------
+// macOS 占位：仍用 rdev 做基础输入源
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+fn rdev_listen_wrapper(
+    app: tauri::AppHandle,
+    shared: Arc<Mutex<SharedState>>,
+    epoch: Instant,
+) {
+    let result = rdev::listen(move |event: rdev::Event| {
+        handle_rdev_event(&app, &shared, epoch, event);
+    });
+    if let Err(e) = result {
+        eprintln!("[lzy-mouse] rdev listen failed: {e:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rdev 事件处理（Windows/macOS 共享，Windows 原生钩子不使用此路径）
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
 fn handle_rdev_event(
     app: &tauri::AppHandle,
     shared: &std::sync::Arc<Mutex<SharedState>>,
@@ -212,15 +568,12 @@ fn handle_rdev_event(
     event: rdev::Event,
 ) {
     let now = now_ms_since(epoch);
+    LAST_HOOK_EVENT_MS.store(now as u64, Ordering::Relaxed);
+
     match event.event_type {
         rdev::EventType::MouseMove { x, y } => {
-            // 单次加锁完成：Drag 距离计算 + last_pos 更新 + 状态机推进。
             let notification = {
-                let mut guard = match shared.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                // 计算与上次坐标的距离供 Drag 判定。
+                let mut guard = lock(shared);
                 let distance = match guard.last_pos {
                     Some((lx, ly)) => {
                         let dx = x - lx;
@@ -241,10 +594,7 @@ fn handle_rdev_event(
         }
         rdev::EventType::ButtonPress(button) => {
             if matches!(button, rdev::Button::Left | rdev::Button::Right) {
-                let mut guard = match shared.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
+                let mut guard = lock(shared);
                 guard.note_input(now);
                 guard.machine.on_mouse_press();
                 let n = collect_if_changed(&mut guard);
@@ -255,14 +605,8 @@ fn handle_rdev_event(
             }
         }
         rdev::EventType::ButtonRelease(button) => {
-            // 与 press 相同的按钮过滤：中键/X 键不参与抓取语义，
-            // 忽略其 release 以保持 press/release 配对对称
-            // （否则中键松开会误触发 touch 唤醒 Sleep / 恢复计时）。
             if matches!(button, rdev::Button::Left | rdev::Button::Right) {
-                let mut guard = match shared.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
+                let mut guard = lock(shared);
                 guard.note_input(now);
                 guard.machine.on_mouse_release(now);
                 let n = collect_if_changed(&mut guard);
@@ -273,10 +617,7 @@ fn handle_rdev_event(
             }
         }
         rdev::EventType::Wheel { .. } => {
-            let mut guard = match shared.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+            let mut guard = lock(shared);
             guard.note_input(now);
             guard.machine.on_scroll(now);
             let n = collect_if_changed(&mut guard);
@@ -286,20 +627,6 @@ fn handle_rdev_event(
             }
         }
         _ => {}
-    }
-}
-
-/// 零延迟窗口跟随：move 回调内直接 set_position。
-fn sync_window(app: &tauri::AppHandle, x: f64, y: f64) {
-    if let Some(window) = app.get_webview_window("main") {
-        match window_position_for(app, x, y) {
-            Ok(pos) => {
-                if let Err(e) = window.set_position(pos) {
-                    eprintln!("[lzy-mouse] set_position failed: {e}");
-                }
-            }
-            Err(e) => eprintln!("[lzy-mouse] position calc failed: {e}"),
-        }
     }
 }
 
@@ -316,8 +643,6 @@ mod win_cursor {
 
     use crate::state_machine::CursorShape;
 
-    /// 预解析的标准光标句柄表。LoadCursorW 不共享系统句柄时会失配，
-    /// 此时全部落 Unknown —— 行为退化为 Idle 显示，不影响正确性关键路径。
     pub struct CursorHandles {
         arrow: HCURSOR,
         hand: HCURSOR,
@@ -347,10 +672,10 @@ mod win_cursor {
                 return CursorShape::IBeam;
             }
             if h == self.busy {
-                return CursorShape::Busy; // AppStarting：后台忙
+                return CursorShape::Busy;
             }
             if h == self.wait {
-                return CursorShape::Wait; // 沙漏：前台忙
+                return CursorShape::Wait;
             }
             if h == self.arrow {
                 return CursorShape::Arrow;
@@ -363,7 +688,6 @@ mod win_cursor {
         LoadCursorW(None, id).unwrap_or_default()
     }
 
-    /// 单次轮询：取当前光标句柄并分类。光标隐藏时返回 None（保持现状）。
     pub fn poll(handles: &CursorHandles) -> Option<CursorShape> {
         let mut info = CURSORINFO {
             cbSize: std::mem::size_of::<CURSORINFO>() as u32,
@@ -373,7 +697,7 @@ mod win_cursor {
             GetCursorInfo(&mut info).ok()?;
         }
         if info.flags.0 & CURSOR_SHOWING.0 == 0 {
-            return None; // 光标隐藏（如播放器、触屏）：不打扰当前状态
+            return None;
         }
         Some(handles.classify(info.hCursor))
     }
@@ -386,23 +710,17 @@ fn cursor_poll_loop(
     epoch: Instant,
 ) {
     let handles = win_cursor::CursorHandles::load();
-    // 上次喂给状态机的光标形状。轮询线程缓存它，仅当形状真正变化时才调
-    // on_cursor_shape：否则 Sleep 态会被 30Hz 的同形状事件反复唤醒又入睡
-    // （on_cursor_shape 不刷新活跃计时 → 同一轮 tick 立即打回 Sleep），
-    // 每次唤醒+入睡各 emit 一条事件，造成 Idle/Sleep 双向刷屏。
     let mut last_fed_shape: Option<CursorShape> = None;
 
     loop {
-        // 1. 光标形状 → 状态机（形状未变化时跳过）
+        if WATCHDOG_GAVE_UP.load(Ordering::Relaxed) {
+            eprintln!("[lzy-mouse] cursor poll loop exiting because watchdog gave up");
+            break;
+        }
+
         if let Some(shape) = win_cursor::poll(&handles) {
             if last_fed_shape != Some(shape) {
                 let mut guard = lock(&shared);
-                // Sleep 只能被真实输入（move/press/scroll）唤醒——那些路径
-                // 都会 touch() 刷新活跃计时。光标静止时系统光标仍可能在
-                // Arrow/Hand 等之间"闪变"（悬停动画、无边框窗口热点切换），
-                // 若放行会把刚入睡的状态立即唤醒，再被同轮 tick 打回 Sleep，
-                // 循环刷屏。因此 Sleep 期间仅放行 Busy/Wait（最高优先级），
-                // 其余形状不喂、也不更新 last_fed_shape——醒后首帧如实喂入。
                 let feed = guard.machine.state != MouseState::Sleep
                     || matches!(shape, CursorShape::Busy | CursorShape::Wait);
                 if feed {
@@ -417,9 +735,7 @@ fn cursor_poll_loop(
             }
         }
 
-        // 2. tick：滚动静默退出 + 闲置入睡（100ms 粒度）
         run_tick(&app, &shared, epoch);
-
         std::thread::sleep(std::time::Duration::from_millis(CURSOR_POLL_INTERVAL_MS));
     }
 }
@@ -453,11 +769,6 @@ fn run_tick(
     let mut guard = lock(shared);
     guard.machine.tick(now);
 
-    // Task 5：闲置入睡（阈值由托盘动态设定，0 = 从不）。
-    // 判定条件与 state_machine::tick 的原 Sleep 分支保持一致：
-    // 仅 Idle/Hover* 会入睡（Busy/Press/Drag 意味着活跃，Sleep 不叠加）；
-    // 区别是活跃基准改读本模块镜像的 last_input_ms（真实输入时刻）。
-    // 阈值为 0 或从未有过输入时跳过——后者避免启动即睡的伪超时。
     let timeout_ms = crate::tray::idle_timeout_ms();
     if timeout_ms > 0
         && matches!(
@@ -467,10 +778,6 @@ fn run_tick(
     {
         if let Some(last_input) = guard.last_input_ms {
             if now - last_input >= timeout_ms as u128 {
-                // 注意：state_machine.rs 的 tick() 以内置 idle_timeout_secs 为基准，
-                // 而 Task 5 要求阈值由托盘动态可变（0 = 从不）。
-                // 因此这里在 tick() 之后直接写入 Sleep：状态机核心逻辑保持原样，
-                // 仅把入睡判定外包到本模块；state_machine.rs 的测试与优先级不变。
                 guard.machine.state = MouseState::Sleep;
             }
         }
@@ -490,4 +797,33 @@ fn lock(shared: &Mutex<SharedState>) -> std::sync::MutexGuard<'_, SharedState> {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// 素材自检（Rust 侧检查源码目录，dev/prod 都找得到）
+// ---------------------------------------------------------------------------
+
+const ASSET_NAMES: &[&str] = &[
+    "idle.png",
+    "hover_clickable.png",
+    "hover_text.png",
+    "press.png",
+    "drag.png",
+    "busy.png",
+    "scroll.png",
+    "sleep.png",
+];
+
+/// 检查 src/assets/li-zeyan/ 下 8 张 PNG 是否存在。
+/// 返回缺失的文件名列表（空表示全部存在）。
+pub fn missing_assets() -> Vec<String> {
+    let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(|p| p.join("src").join("assets").join("li-zeyan"))
+        .unwrap_or_default();
+    ASSET_NAMES
+        .iter()
+        .filter(|name| !base.join(name).exists())
+        .map(|s| s.to_string())
+        .collect()
 }

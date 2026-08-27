@@ -21,7 +21,7 @@
 ### 第 1 张：定妆图（参考基准，不放入程序）
 
 - **文件名**：`base_reference.png`
-- **存放路径**：`assets/li-zeyan/raw/`（只作参考用，不放最终目录）
+- **存放路径**：`src/assets/li-zeyan/raw/`（只作参考用，不放最终目录）
 - **提示词**：
 
 ```
@@ -33,7 +33,7 @@
 ### 第 2 张：待机（默认状态）
 
 - **文件名**：`idle.png`
-- **存放路径**：`assets/li-zeyan/idle.png`
+- **存放路径**：`src/assets/li-zeyan/idle.png`
 - **生成方式**：上传 `base_reference.png` 作参考图
 - **提示词**：
 
@@ -46,7 +46,7 @@
 ### 第 3 张：悬停可点击元素（手型光标）
 
 - **文件名**：`hover_clickable.png`
-- **存放路径**：`assets/li-zeyan/hover_clickable.png`
+- **存放路径**：`src/assets/li-zeyan/hover_clickable.png`
 - **提示词**：
 
 ```
@@ -58,7 +58,7 @@
 ### 第 4 张：悬停文本输入框（I 形光标）
 
 - **文件名**：`hover_text.png`
-- **存放路径**：`assets/li-zeyan/hover_text.png`
+- **存放路径**：`src/assets/li-zeyan/hover_text.png`
 - **提示词**：
 
 ```
@@ -70,7 +70,7 @@
 ### 第 5 张：点击/按住
 
 - **文件名**：`press.png`
-- **存放路径**：`assets/li-zeyan/press.png`
+- **存放路径**：`src/assets/li-zeyan/press.png`
 - **提示词**：
 
 ```
@@ -82,7 +82,7 @@
 ### 第 6 张：拖拽中
 
 - **文件名**：`drag.png`
-- **存放路径**：`assets/li-zeyan/drag.png`
+- **存放路径**：`src/assets/li-zeyan/drag.png`
 - **提示词**：
 
 ```
@@ -94,7 +94,7 @@
 ### 第 7 张：忙碌/加载中
 
 - **文件名**：`busy.png`
-- **存放路径**：`assets/li-zeyan/busy.png`
+- **存放路径**：`src/assets/li-zeyan/busy.png`
 - **提示词**：
 
 ```
@@ -106,7 +106,7 @@
 ### 第 8 张：快速滚动
 
 - **文件名**：`scroll.png`
-- **存放路径**：`assets/li-zeyan/scroll.png`
+- **存放路径**：`src/assets/li-zeyan/scroll.png`
 - **提示词**：
 
 ```
@@ -118,7 +118,7 @@
 ### 第 9 张：闲置小睡
 
 - **文件名**：`sleep.png`
-- **存放路径**：`assets/li-zeyan/sleep.png`
+- **存放路径**：`src/assets/li-zeyan/sleep.png`
 - **提示词**：
 
 ```
@@ -138,7 +138,7 @@
 7. **文件存放汇总**（最终程序读取的 8 张，去掉 raw）：
 
 ```
-assets/li-zeyan/
+src/assets/li-zeyan/
 ├── idle.png
 ├── hover_clickable.png
 ├── hover_text.png
