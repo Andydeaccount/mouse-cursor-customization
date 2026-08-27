@@ -160,12 +160,13 @@ fn announce_settings_periodically(app: AppHandle<Wry>) {
     std::thread::Builder::new()
         .name("lzy-settings-announce".into())
         .spawn(move || {
-            for attempt in 0..20u32 {
+            // 前端 listen 在 setup 返回后才注册，单次 emit 可能丢；
+            // 保留两次（启动时 + 500ms 后）作为最小兜底，避免 10 秒 20 次刷屏。
+            for attempt in 0..2u32 {
                 let payload = full_payload(&app);
                 if let Err(e) = app.emit("settings-changed", payload) {
                     eprintln!("[lzy-mouse] settings announce #{attempt} failed: {e}");
                 }
-                // 0.5s × 20 ≈ 启动后 10 秒窗口，覆盖 dev 冷启动
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
         })
@@ -376,15 +377,19 @@ fn handle_menu_event(app: &AppHandle<Wry>, id: &str) {
             let result = if desired { manager.enable() } else { manager.disable() };
             match result {
                 Ok(_) => {
-                    lock_settings(&state.settings).autostart = desired;
+                    {
+                        let mut s = lock_settings(&state.settings);
+                        s.autostart = desired;
+                        s.save_or_log();
+                    }
                     state.autostart.set_checked(desired).ok();
-                    broadcast(app);
                     println!("[lzy-mouse] autostart -> {desired}");
                 }
                 Err(e) => {
                     eprintln!("[lzy-mouse] autostart write failed: {e:?}");
-                    // 回滚 UI 到真实状态
+                    // 回滚 UI 与内存镜像到真实状态，避免勾选与注册表脱节
                     if let Ok(actual) = manager.is_enabled() {
+                        lock_settings(&state.settings).autostart = actual;
                         state.autostart.set_checked(actual).ok();
                     }
                 }

@@ -467,6 +467,10 @@ fn run_tick(
     {
         if let Some(last_input) = guard.last_input_ms {
             if now - last_input >= timeout_ms as u128 {
+                // 注意：state_machine.rs 的 tick() 以内置 idle_timeout_secs 为基准，
+                // 而 Task 5 要求阈值由托盘动态可变（0 = 从不）。
+                // 因此这里在 tick() 之后直接写入 Sleep：状态机核心逻辑保持原样，
+                // 仅把入睡判定外包到本模块；state_machine.rs 的测试与优先级不变。
                 guard.machine.state = MouseState::Sleep;
             }
         }
