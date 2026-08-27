@@ -1,5 +1,7 @@
 pub mod mouse_hook;
+pub mod settings;
 pub mod state_machine;
+pub mod tray;
 
 use tauri::Manager;
 
@@ -13,9 +15,20 @@ fn greet(name: &str) -> String {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .invoke_handler(tauri::generate_handler![greet])
         .setup(|app| {
             let handle = app.handle().clone();
+
+            // 托盘 + 设置持久化 + 鼠标穿透 + autostart 一致性。
+            // 必须在窗口定位之前完成穿透设置，避免首帧后仍拦截点击；
+            // 失败只降级（无托盘/无穿透），不让整个进程起不来。
+            if let Err(e) = tray::init(app) {
+                eprintln!("[lzy-mouse] tray init failed: {e}");
+            }
 
             // 主窗口初始位置：主显示器水平居中、垂直偏上（黄金分割附近）。
             if let Some(window) = handle.get_webview_window("main") {

@@ -30,6 +30,14 @@ const CURSOR_OFFSET_Y: f64 = 16.0;
 /// 所有线程共享的可变状态。
 struct SharedState {
     machine: StateMachine,
+    /// 最近一次真实输入（move/press/release/scroll）的时间戳。
+    /// Task 5 起闲置入睡改由本模块门控（见 run_tick），
+    /// 这里镜像一份「最后活跃时刻」用于超时判定——
+    /// 状态机自身的 last_activity_ms 是私有的，不便读取；
+    /// 且本镜像只统计真实输入，与 state_machine::touch 的语义一致
+    /// （on_cursor_shape 不刷新活跃计时，也不应推迟入睡）。
+    /// None 表示尚未收到首个输入——与幽灵帧同理，不参与入睡判定。
+    last_input_ms: Option<u128>,
     /// 最近一次 mouse_move 的物理像素坐标（用于状态 emit 时附带位置）；
     /// None 表示尚未收到首个 move——该阶段的状态一律不对外发送，
     /// 避免「初始态 Idle@(0,0)」幽灵帧出现在前端。
@@ -39,12 +47,23 @@ struct SharedState {
 }
 
 impl SharedState {
-    fn new(idle_timeout_secs: u64) -> Self {
+    fn new() -> Self {
         Self {
-            machine: StateMachine::new(idle_timeout_secs),
+            // 内建入睡停用（timeout=0）：阈值由托盘动态可变，
+            // 入睡改在本模块 run_tick 里按 tray::idle_timeout_ms() 判定。
+            // state_machine.rs 一行未动，28 个既有测试全部保留原语义。
+            machine: StateMachine::new(0),
+            last_input_ms: None,
             last_pos: None,
             last_sent_state: None,
         }
+    }
+
+    /// 真实输入发生时调用：刷新共享活跃时间戳并唤醒 Sleep
+    /// （对齐 state_machine::touch 的语义；move/press/release/scroll
+    /// 本身就会调机器的 touch，这里只维护本模块的镜像）。
+    fn note_input(&mut self, now_ms: u128) {
+        self.last_input_ms = Some(now_ms);
     }
 }
 
@@ -135,9 +154,8 @@ fn window_position_for(
 
 pub fn start(app_handle: tauri::AppHandle) {
     let epoch = Instant::now();
-    let idle_timeout_secs = 60u64; // TODO(Task 5): 从设置读取
 
-    let shared = std::sync::Arc::new(Mutex::new(SharedState::new(idle_timeout_secs)));
+    let shared = std::sync::Arc::new(Mutex::new(SharedState::new()));
 
     // ---- rdev 全局钩子线程 ----
     {
@@ -212,6 +230,7 @@ fn handle_rdev_event(
                     None => 0.0,
                 };
                 guard.last_pos = Some((x, y));
+                guard.note_input(now);
                 guard.machine.on_mouse_move(now, distance);
                 collect_if_changed(&mut guard)
             };
@@ -226,6 +245,7 @@ fn handle_rdev_event(
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
                 };
+                guard.note_input(now);
                 guard.machine.on_mouse_press();
                 let n = collect_if_changed(&mut guard);
                 drop(guard);
@@ -243,6 +263,7 @@ fn handle_rdev_event(
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
                 };
+                guard.note_input(now);
                 guard.machine.on_mouse_release(now);
                 let n = collect_if_changed(&mut guard);
                 drop(guard);
@@ -256,6 +277,7 @@ fn handle_rdev_event(
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
+            guard.note_input(now);
             guard.machine.on_scroll(now);
             let n = collect_if_changed(&mut guard);
             drop(guard);
@@ -430,6 +452,26 @@ fn run_tick(
     let now = now_ms_since(epoch);
     let mut guard = lock(shared);
     guard.machine.tick(now);
+
+    // Task 5：闲置入睡（阈值由托盘动态设定，0 = 从不）。
+    // 判定条件与 state_machine::tick 的原 Sleep 分支保持一致：
+    // 仅 Idle/Hover* 会入睡（Busy/Press/Drag 意味着活跃，Sleep 不叠加）；
+    // 区别是活跃基准改读本模块镜像的 last_input_ms（真实输入时刻）。
+    // 阈值为 0 或从未有过输入时跳过——后者避免启动即睡的伪超时。
+    let timeout_ms = crate::tray::idle_timeout_ms();
+    if timeout_ms > 0
+        && matches!(
+            guard.machine.state,
+            MouseState::Idle | MouseState::HoverClickable | MouseState::HoverText
+        )
+    {
+        if let Some(last_input) = guard.last_input_ms {
+            if now - last_input >= timeout_ms as u128 {
+                guard.machine.state = MouseState::Sleep;
+            }
+        }
+    }
+
     let n = collect_if_changed(&mut guard);
     drop(guard);
     if let Some(n) = n {
