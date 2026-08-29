@@ -65,16 +65,31 @@ Q 版形象要跟随系统鼠标，必须监听全局鼠标事件，这需要 ma
 光标形状检测（悬停可点击/悬停文本框/忙碌三个状态）目前是占位实现，macOS 上不会触发；
 其余由按键/滚动/闲置驱动的状态（按下/拖拽/滚动/小睡/待机）正常。后续可补 `NSCursor` 检测。
 
-## 通过 GitHub Actions 产出 macOS 安装包
+## 通过 GitHub Actions 产出安装包
 
-仓库已配置 `.github/workflows/build-macos.yml`：推到 `main` 或打 `v*` 标签时，
-云端 Mac 自动编译并把 `.dmg` 存为构建产物；打 `v*` 标签时还会自动建 Release 并挂载 `.dmg`。
+仓库已配置 `.github/workflows/build-release.yml`：推到 `main` 或打 `v*` 标签时，
+云端同时构建 **macOS（.dmg）** 和 **Windows（NSIS .exe）** 两个安装包；
+打 `v*` 标签时还会自动建 Release 并把两个包都挂上去。
 
 ```bash
-git tag v0.1.0 && git push origin v0.1.0   # 触发 Release 构建
+git tag v0.1.1 && git push origin v0.1.1   # 触发 Release 构建
 ```
 
-朋友直接从 Releases 页下载 `.dmg` 即可，无需本地编译。
+朋友直接从 Releases 页下载对应平台的安装包即可，无需本地编译。
+
+### Windows 安装包（NSIS .exe）
+
+- 下载 `LZY Mouse_x.x.x_x64-setup.exe`，双击运行。
+- 安装界面为简体中文；**安装路径可改**（默认装到当前用户目录，无需管理员权限）。
+- 安装完成后**自动创建桌面快捷方式**和开始菜单项。
+- 首次运行可能弹 SmartScreen「Windows 已保护你的电脑」（未签名所致），
+  点「更多信息」→「仍要运行」即可。
+
+### macOS 安装包（.dmg）
+
+- 下载 `.dmg`，双击挂载，把 App **拖进「应用程序」**文件夹即可（macOS 无"安装位置/桌面快捷方式"概念）。
+- 首次打开：**右键 App → 打开**（未签名，绕过 Gatekeeper）。
+- 之后需授予「输入监控」权限，详见下文。
 
 ## 投放素材
 
