@@ -3,6 +3,9 @@ pub mod settings;
 pub mod state_machine;
 pub mod tray;
 
+#[cfg(target_os = "macos")]
+pub mod macos_perm;
+
 use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

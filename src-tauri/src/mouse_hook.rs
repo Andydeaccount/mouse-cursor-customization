@@ -65,6 +65,11 @@ static EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
 /// 最近收到钩子事件的时间戳（毫秒 since epoch），0 表示尚未收到。
 static LAST_HOOK_EVENT_MS: AtomicU64 = AtomicU64::new(0);
 
+/// macOS：是否已授予「输入监控」权限。仅 macOS 路径使用；
+/// 未授权时角色停在角落待机，授权后由轮询循环自动开钩。
+#[cfg(target_os = "macos")]
+static LISTEN_ACCESS_GRANTED: AtomicBool = AtomicBool::new(false);
+
 /// 所有线程共享的可变状态。
 struct SharedState {
     machine: StateMachine,
@@ -298,13 +303,27 @@ pub fn start(app_handle: tauri::AppHandle) {
 
     #[cfg(target_os = "macos")]
     {
-        let app = app_handle.clone();
-        let hook_shared = shared.clone();
-        let hook_epoch = epoch;
-        std::thread::Builder::new()
-            .name("lzy-rdev-hook".into())
-            .spawn(move || rdev_listen_wrapper(app, hook_shared, hook_epoch))
-            .expect("failed to spawn rdev hook thread");
+        // ---- 输入监控权限门禁 ----
+        // 未授权时 rdev::listen 会静默收不到事件（角色僵住像死机）。
+        // 改为：未授权 → 角色停角落待机 + 每秒轮询权限；授权后自动开钩跟随。
+        let granted = crate::macos_perm::has_listen_access();
+        LISTEN_ACCESS_GRANTED.store(granted, Ordering::Relaxed);
+        if !granted {
+            // 触发一次系统授权弹窗（仅首次有效；之后只能去设置手动开）。
+            let after = crate::macos_perm::request_listen_access();
+            LISTEN_ACCESS_GRANTED.store(after, Ordering::Relaxed);
+            println!(
+                "[lzy-mouse] macOS listen access: {}",
+                if after { "granted" } else { "pending (corner-standby)" }
+            );
+        }
+
+        if LISTEN_ACCESS_GRANTED.load(Ordering::Relaxed) {
+            spawn_macos_listener(app_handle.clone(), shared.clone(), epoch);
+        } else {
+            // 待机：把角色停到屏幕角落，并每秒检查权限是否已授予。
+            spawn_macos_standby(app_handle.clone(), shared.clone(), epoch);
+        }
 
         let tick_app = app_handle;
         let tick_shared = shared;
@@ -587,8 +606,90 @@ fn spawn_watchdog(_app: tauri::AppHandle, epoch: Instant) {
 }
 
 // ---------------------------------------------------------------------------
-// macOS 占位：仍用 rdev 做基础输入源
+// macOS：输入监听（rdev / CGEventTap）+ 权限待机
 // ---------------------------------------------------------------------------
+
+/// 启动 rdev 全局监听线程。仅在已授予「输入监控」权限后调用。
+#[cfg(target_os = "macos")]
+fn spawn_macos_listener(
+    app: tauri::AppHandle,
+    shared: Arc<Mutex<SharedState>>,
+    epoch: Instant,
+) {
+    std::thread::Builder::new()
+        .name("lzy-rdev-hook".into())
+        .spawn(move || rdev_listen_wrapper(app, shared, epoch))
+        .expect("failed to spawn rdev hook thread");
+}
+
+/// 未授权降级：角色停到主屏右下角待机（显示 sleep 图，不跟手），
+/// 每秒轮询权限；一旦用户在系统设置勾选授权，自动启动监听并切回跟手。
+/// 这样朋友授权后无需重启 App 即可生效。
+#[cfg(target_os = "macos")]
+fn spawn_macos_standby(
+    app: tauri::AppHandle,
+    shared: Arc<Mutex<SharedState>>,
+    epoch: Instant,
+) {
+    std::thread::Builder::new()
+        .name("lzy-macos-standby".into())
+        .spawn(move || {
+            // 先把角色放到角落待机位 + 切到 Sleep 图（仅做这一次）。
+            park_window_in_corner(&app);
+            force_send_state(&app, &shared, MouseState::Sleep);
+
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                if crate::macos_perm::has_listen_access() {
+                    LISTEN_ACCESS_GRANTED.store(true, Ordering::Relaxed);
+                    println!("[lzy-mouse] listen access granted, starting listener");
+                    spawn_macos_listener(app.clone(), shared.clone(), epoch);
+                    break;
+                }
+            }
+        })
+        .expect("failed to spawn macos standby thread");
+}
+
+/// 把主窗口停到主显示器右下角（留边距），未授权时的「待机位」。
+/// 不复用 window_position_for：那套是为「钉住光标」设计的，这里要固定角落。
+#[cfg(target_os = "macos")]
+fn park_window_in_corner(app: &tauri::AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let Ok(Some(monitor)) = window.primary_monitor() else {
+        return;
+    };
+    let pos = monitor.position();
+    let size = monitor.size();
+    let Ok(outer) = window.outer_size() else {
+        return;
+    };
+    // 右下角，留 24px 物理边距（约 Retina 上的 12pt 视觉边距）。
+    let margin: i32 = 24;
+    let x = pos.x + size.width as i32 - outer.width as i32 - margin;
+    let y = pos.y + size.height as i32 - outer.height as i32 - margin;
+    let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+}
+
+/// 强制把某个状态推给前端（绕过「仅变化才发」的去重），
+/// 用于待机时无论当前状态如何都显示 Sleep 待机图。
+#[cfg(target_os = "macos")]
+fn force_send_state(
+    app: &tauri::AppHandle,
+    shared: &Arc<Mutex<SharedState>>,
+    state: MouseState,
+) {
+    let (x, y) = {
+        let mut guard = lock(shared);
+        guard.machine.state = state;
+        let pos = guard.last_pos.unwrap_or((0.0, 0.0));
+        guard.last_sent_state = None; // 清掉去重记忆，保证这次一定发出
+        pos
+    };
+    deliver_notification(app, &StateNotification { state, x, y });
+}
 
 #[cfg(target_os = "macos")]
 fn rdev_listen_wrapper(

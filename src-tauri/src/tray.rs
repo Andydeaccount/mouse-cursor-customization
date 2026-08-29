@@ -56,6 +56,9 @@ struct TrayMenuItems {
     idle_300: CheckMenuItem<Wry>,
     idle_never: CheckMenuItem<Wry>,
     autostart: CheckMenuItem<Wry>,
+    /// macOS：输入监控权限引导项（未授权可点跳设置，授权后禁用）。
+    #[cfg(target_os = "macos")]
+    open_perm: MenuItem<Wry>,
 }
 
 fn lock_settings(shared: &SharedSettings) -> std::sync::MutexGuard<'_, Settings> {
@@ -77,6 +80,9 @@ mod ids {
     pub const IDLE_5M: &str = "idle-300";
     pub const IDLE_NEVER: &str = "idle-never";
     pub const AUTOSTART: &str = "autostart";
+    /// macOS：跳转「输入监控」系统设置（未授权时可用）。
+    #[cfg(target_os = "macos")]
+    pub const OPEN_PERM: &str = "open-permission";
     pub const QUIT: &str = "quit";
 }
 
@@ -254,6 +260,18 @@ pub fn set_size(app: AppHandle<Wry>, size: u32) {
 // 托盘构建
 // ---------------------------------------------------------------------------
 
+/// macOS：根据「输入监控」权限状态构造引导菜单项。
+/// 未授权：「⚠ 去授权输入监控…」可点，点击跳系统设置；
+/// 已授权：「✓ 已授权输入监控」禁用，作为状态指示。
+#[cfg(target_os = "macos")]
+fn build_perm_item(app: &AppHandle<Wry>) -> tauri::Result<MenuItem<Wry>> {
+    if crate::macos_perm::has_listen_access() {
+        MenuItem::with_id(app, ids::OPEN_PERM, "✓ 已授权输入监控", false, None::<&str>)
+    } else {
+        MenuItem::with_id(app, ids::OPEN_PERM, "⚠ 去授权输入监控…", true, None::<&str>)
+    }
+}
+
 fn build_tray(app: &AppHandle<Wry>, shared: SharedSettings) -> tauri::Result<()> {
     let initial = lock_settings(&shared);
 
@@ -269,6 +287,8 @@ fn build_tray(app: &AppHandle<Wry>, shared: SharedSettings) -> tauri::Result<()>
         idle_300: check(ids::IDLE_5M, "闲置小睡：5 分钟", initial.idle_timeout_secs == 300)?,
         idle_never: check(ids::IDLE_NEVER, "闲置小睡：从不", initial.idle_timeout_secs == 0)?,
         autostart: check(ids::AUTOSTART, "开机自启", initial.autostart)?,
+        #[cfg(target_os = "macos")]
+        open_perm: build_perm_item(app)?,
     };
     drop(initial); // MutexGuard 不能跨 run_main_thread 的阻塞点存活
 
@@ -280,6 +300,28 @@ fn build_tray(app: &AppHandle<Wry>, shared: SharedSettings) -> tauri::Result<()>
     let sep3 = PredefinedMenuItem::separator(app)?;
     let sep4 = PredefinedMenuItem::separator(app)?;
 
+    // macOS 在「调整尺寸」之后插入权限引导项（items.open_perm）；其它平台无此项。
+    #[cfg(target_os = "macos")]
+    let menu = Menu::with_items(
+        app,
+        &[
+            &items.toggle_visible,
+            &sep1,
+            &open_settings,
+            &items.open_perm,
+            &sep2,
+            &items.idle_30,
+            &items.idle_60,
+            &items.idle_300,
+            &items.idle_never,
+            &sep3,
+            &items.autostart,
+            &sep4,
+            &quit,
+        ],
+    )?;
+
+    #[cfg(not(target_os = "macos"))]
     let menu = Menu::with_items(
         app,
         &[
@@ -305,6 +347,8 @@ fn build_tray(app: &AppHandle<Wry>, shared: SharedSettings) -> tauri::Result<()>
         idle_300,
         idle_never,
         autostart,
+        #[cfg(target_os = "macos")]
+        open_perm,
     } = items;
     app.manage(TrayState {
         settings: shared,
@@ -314,6 +358,8 @@ fn build_tray(app: &AppHandle<Wry>, shared: SharedSettings) -> tauri::Result<()>
         idle_300,
         idle_never,
         autostart,
+        #[cfg(target_os = "macos")]
+        open_perm,
     });
 
     TrayIconBuilder::with_id("lzy-main")
@@ -340,6 +386,9 @@ struct TrayState {
     idle_300: CheckMenuItem<Wry>,
     idle_never: CheckMenuItem<Wry>,
     autostart: CheckMenuItem<Wry>,
+    /// macOS：输入监控权限引导项（授权后改为禁用指示）。
+    #[cfg(target_os = "macos")]
+    open_perm: MenuItem<Wry>,
 }
 
 // ---------------------------------------------------------------------------
@@ -387,6 +436,14 @@ fn handle_menu_event(app: &AppHandle<Wry>, id: &str) {
             refresh_idle_checks(&state, secs);
             settings_save_and_broadcast(app, &state);
             println!("[lzy-mouse] idle timeout set to {secs}s");
+        }
+        #[cfg(target_os = "macos")]
+        ids::OPEN_PERM => {
+            // 跳转系统设置「输入监控」面板。授权由待机循环感知并自动开钩，
+            // 无需重启；这里只把菜单项标为已点击（禁用），避免重复跳面板。
+            crate::macos_perm::open_listen_access_settings();
+            state.open_perm.set_enabled(false).ok();
+            state.open_perm.set_text("✓ 已打开设置（勾选后自动生效）").ok();
         }
         ids::AUTOSTART => {
             // 用注册表实际状态取反，而不是信任 muda 的勾选翻转
