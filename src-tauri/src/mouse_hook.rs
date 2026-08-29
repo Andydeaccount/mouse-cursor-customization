@@ -70,6 +70,18 @@ static LAST_HOOK_EVENT_MS: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "macos")]
 static LISTEN_ACCESS_GRANTED: AtomicBool = AtomicBool::new(false);
 
+/// 钩子线程写、window-mover 线程读的最新鼠标物理坐标。
+///
+/// 架构要点：WH_MOUSE_LL 低级钩子回调若阻塞超过约 300ms 会被系统强制摘钩，
+/// 而 Tauri 的 set_position / monitor_from_point 都要同步发给主 UI 线程执行——
+/// 一旦主线程被「拖动设置窗标题栏的模态移动循环」占住，这些调用就卡住整个钩子，
+/// 表现为鼠标本身都卡 1-2 秒。
+///
+/// 因此钩子回调里**绝不直接碰窗口**：只把坐标写进这里立即返回，
+/// 由独立的 window-mover 线程异步读取并搬窗。它被阻塞最多只是窗口晚几帧，
+/// 绝不影响鼠标本身。
+static LATEST_CURSOR_POS: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+
 /// 所有线程共享的可变状态。
 struct SharedState {
     machine: StateMachine,
@@ -258,7 +270,8 @@ fn window_position_for(
     ))
 }
 
-/// 零延迟窗口跟随：move 回调内直接 set_position。
+/// 实际搬窗：计算目标位置并 set_position。
+/// 只由 window-mover 线程调用，绝不在钩子回调里调（见 LATEST_CURSOR_POS 注释）。
 fn sync_window(app: &tauri::AppHandle, x: f64, y: f64) {
     if let Some(window) = app.get_webview_window("main") {
         match window_position_for(app, x, y) {
@@ -272,6 +285,29 @@ fn sync_window(app: &tauri::AppHandle, x: f64, y: f64) {
     }
 }
 
+/// window-mover 线程：以固定频率读最新鼠标坐标并异步搬窗。
+///
+/// 这是「窗口跟随」的唯一执行者。钩子回调只写 LATEST_CURSOR_POS，
+/// 这里以 ~120Hz 取出并调 sync_window。即使主线程被模态循环占住导致
+/// set_position 阻塞，也只是窗口晚几帧，钩子（鼠标）永不受影响。
+fn window_mover_loop(app: tauri::AppHandle) {
+    let mut last_moved: Option<(i32, i32)> = None;
+    loop {
+        std::thread::sleep(Duration::from_millis(8)); // ~120Hz，远快于感知
+        let (x, y) = match LATEST_CURSOR_POS.lock() {
+            Ok(p) => *p,
+            Err(poisoned) => *poisoned.into_inner(),
+        };
+        // 没动过就跳过，省得空转调窗口 API。
+        let key = (x.round() as i32, y.round() as i32);
+        if last_moved == Some(key) {
+            continue;
+        }
+        last_moved = Some(key);
+        sync_window(&app, x, y);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 入口
 // ---------------------------------------------------------------------------
@@ -279,6 +315,9 @@ fn sync_window(app: &tauri::AppHandle, x: f64, y: f64) {
 pub fn start(app_handle: tauri::AppHandle) {
     let epoch = Instant::now();
     let shared = std::sync::Arc::new(Mutex::new(SharedState::new()));
+    // window-mover 线程在所有 cfg 分支之后才启动，先留一份句柄，
+    // 避免被 Windows/macOS 分支里的赋值 move 走。
+    let mover_app = app_handle.clone();
 
     #[cfg(target_os = "windows")]
     {
@@ -333,6 +372,12 @@ pub fn start(app_handle: tauri::AppHandle) {
             .spawn(move || macos_tick_loop(tick_app, tick_shared, tick_epoch))
             .expect("failed to spawn tick thread");
     }
+
+    // 窗口搬移线程（两平台共用）：异步跟随，钩子/事件回调永不被窗口调用阻塞。
+    std::thread::Builder::new()
+        .name("lzy-window-mover".into())
+        .spawn(move || window_mover_loop(mover_app))
+        .expect("failed to spawn window mover thread");
 }
 
 // ---------------------------------------------------------------------------
@@ -509,7 +554,11 @@ fn handle_hook_event(
                 guard.machine.on_mouse_move(now, distance);
                 collect_if_changed(&mut guard)
             };
-            sync_window(app, x, y);
+            // 关键：只记录坐标，立即返回。窗口搬移交给 window-mover 线程异步做，
+            // 避免在钩子回调里同步 set_position（会被主线程模态移动循环阻塞）。
+            if let Ok(mut pos) = LATEST_CURSOR_POS.lock() {
+                *pos = (x, y);
+            }
             n
         }
         MouseAction::LeftPress | MouseAction::RightPress => {
@@ -736,7 +785,10 @@ fn handle_rdev_event(
                 guard.machine.on_mouse_move(now, distance);
                 collect_if_changed(&mut guard)
             };
-            sync_window(app, x, y);
+            // 与 Windows 钩子同理：只记录坐标，搬窗交给 window-mover 线程。
+            if let Ok(mut pos) = LATEST_CURSOR_POS.lock() {
+                *pos = (x, y);
+            }
             if let Some(n) = notification {
                 deliver_notification(app, &n);
             }
