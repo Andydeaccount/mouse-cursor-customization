@@ -15,8 +15,8 @@
       {
         "label": "main",
         "title": "LZY Mouse",
-        "width": 160,
-        "height": 160,
+        "width": 260,
+        "height": 260,
         "transparent": true,
         "decorations": false,
         "alwaysOnTop": true,
@@ -24,6 +24,21 @@
         "resizable": false,
         "focus": false,
         "shadow": false
+      },
+      {
+        "label": "settings",
+        "title": "调整尺寸",
+        "url": "settings.html",
+        "width": 420,
+        "height": 240,
+        "transparent": false,
+        "decorations": true,
+        "alwaysOnTop": false,
+        "skipTaskbar": false,
+        "resizable": false,
+        "focus": true,
+        "visible": false,
+        "shadow": true
       }
     ],
     "security": {

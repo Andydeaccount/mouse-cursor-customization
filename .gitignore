@@ -22,3 +22,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# redesign working files (source PNGs, contact sheets, briefs)
+src/assets/li-zeyan/redesign-v2/

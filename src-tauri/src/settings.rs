@@ -13,14 +13,17 @@ use serde::{Deserialize, Serialize};
 const CONFIG_DIR: &str = "lzy-mouse";
 const CONFIG_FILE: &str = "settings.json";
 
+/// Q 版显示尺寸的合法范围（px）。托盘滑条与数值输入共用此边界。
+pub const MIN_SIZE: u32 = 48;
+pub const MAX_SIZE: u32 = 216;
+
 /// settings.json 的完整结构。
 ///
-/// `size` 仅接受 48 | 72；反序列化出其它值时在 load 阶段修正为默认，
-/// 保证 tray 单选菜单的三态（小/中）不会出现第四态。
+/// `size` 为 48..=216 的任意整数；反序列化出越界值时在 load 阶段 clamp 回区间。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)] // 文件缺字段时逐字段走 Default，向前兼容
 pub struct Settings {
-    /// Q 版显示尺寸（px）：48 或 72。
+    /// Q 版显示尺寸（px）：48..=216。
     pub size: u32,
     /// Q 版是否可见（窗口级 show/hide 与前端 hidden-state 共用此开关）。
     pub visible: bool,
@@ -42,14 +45,15 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// 非法 size 归一化：只允许 48 / 72，其余回落默认 72。
+    /// 越界 size 收敛：clamp 进 48..=216（手改配置文件的防御）。
     fn sanitize(&mut self) {
-        if self.size != 48 && self.size != 72 {
+        let clamped = self.size.clamp(MIN_SIZE, MAX_SIZE);
+        if clamped != self.size {
             eprintln!(
-                "[lzy-mouse] settings: invalid size {}, falling back to 72",
-                self.size
+                "[lzy-mouse] settings: size {} out of range, clamped to {}",
+                self.size, clamped
             );
-            self.size = 72;
+            self.size = clamped;
         }
     }
 }
@@ -149,12 +153,18 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_rejects_unknown_sizes() {
+    fn sanitize_clamps_out_of_range_sizes() {
         let mut s = Settings { size: 999, ..Settings::default() };
         s.sanitize();
-        assert_eq!(s.size, 72);
-        let mut s = Settings { size: 48, ..Settings::default() };
+        assert_eq!(s.size, MAX_SIZE);
+        let mut s = Settings { size: 10, ..Settings::default() };
         s.sanitize();
-        assert_eq!(s.size, 48);
+        assert_eq!(s.size, MIN_SIZE);
+        // 区间内任意整数原样保留
+        for v in [MIN_SIZE, 72, 130, MAX_SIZE] {
+            let mut s = Settings { size: v, ..Settings::default() };
+            s.sanitize();
+            assert_eq!(s.size, v);
+        }
     }
 }

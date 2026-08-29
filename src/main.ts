@@ -51,7 +51,8 @@ function hideFallback(): void {
 
 /**
  * 切换状态：换图 + 切 #stage 的 class 驱动 CSS 动画。
- * 渐变走两段式：先把 opacity 压到 0（80ms 过渡），过渡结束换 src 并升回 1。
+ * 修复闪白：不再先把图降到透明再换 src，而是先预加载新图（缓存就绪后）瞬间替换，
+ * 换图期间旧图保持显示，绝不出现"窗口完全透明"的帧。
  */
 function applyState(state: SpriteState): void {
   const nextSrc = SPRITES[state];
@@ -66,18 +67,18 @@ function applyState(state: SpriteState): void {
 
   hideFallback();
 
-  // 两段式透明度切换：先降到 0（80ms），结束后换图并升回 1。
-  // transitionend 不触发时（如窗口后台）由 setTimeout 兜底，保证不会停在透明态。
-  spriteEl.style.opacity = "0";
-  let settled = false;
-  const reveal = () => {
-    if (settled) return;
-    settled = true;
-    spriteEl.src = nextSrc;
+  // 预加载新图，加载完成（已缓存）后再替换 src，避免替换瞬间的解码白屏。
+  // onerror 兜底交给主 <img> 的 onerror 处理（保持一致行为）。
+  const pre = new Image();
+  pre.onload = () => {
     spriteEl.style.opacity = "1";
+    spriteEl.src = nextSrc;
   };
-  spriteEl.addEventListener("transitionend", reveal, { once: true });
-  window.setTimeout(reveal, 100);
+  pre.onerror = () => {
+    console.error(`[lzy-mouse] sprite failed to preload: ${nextSrc}`);
+    showFallback(state);
+  };
+  pre.src = nextSrc;
 
   spriteEl.onerror = () => {
     console.error(`[lzy-mouse] sprite failed to load: ${nextSrc}`);

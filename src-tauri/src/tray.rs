@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, Wry};
+use tauri::{AppHandle, Emitter, Listener, Manager, Wry};
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::settings::{self, Settings};
@@ -31,9 +31,18 @@ use crate::settings::{self, Settings};
 /// 托盘改设置时更新；mouse_hook 的 tick 循环每轮读取。
 static IDLE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(60_000);
 
+/// 全局 Q 版形象显示尺寸（px），与前端 --sprite-size 对齐。
+/// mouse_hook 的窗口紧贴定位每轮读取，避免角色与鼠标分离。
+static SPRITE_SIZE_PX: AtomicU64 = AtomicU64::new(72);
+
 /// mouse_hook 读取当前闲置阈值（毫秒）。Relaxed 足够：晚一个 tick 应用无感知差异。
 pub fn idle_timeout_ms() -> u64 {
     IDLE_TIMEOUT_MS.load(Ordering::Relaxed)
+}
+
+/// mouse_hook 读取当前形象显示尺寸（px）。Relaxed 足够：紧贴计算允许一帧延迟。
+pub fn sprite_size_px() -> u64 {
+    SPRITE_SIZE_PX.load(Ordering::Relaxed)
 }
 
 /// 托盘改动后 Settings 在内存中的镜像。所有交互先改这里再落盘/广播。
@@ -42,8 +51,6 @@ type SharedSettings = Arc<Mutex<Settings>>;
 /// 持有全部需要动态读写勾选态的菜单项。
 struct TrayMenuItems {
     toggle_visible: CheckMenuItem<Wry>,
-    size_small: CheckMenuItem<Wry>,
-    size_medium: CheckMenuItem<Wry>,
     idle_30: CheckMenuItem<Wry>,
     idle_60: CheckMenuItem<Wry>,
     idle_300: CheckMenuItem<Wry>,
@@ -64,8 +71,7 @@ fn lock_settings(shared: &SharedSettings) -> std::sync::MutexGuard<'_, Settings>
 
 mod ids {
     pub const TOGGLE_VISIBLE: &str = "toggle-visible";
-    pub const SIZE_SMALL: &str = "size-48";
-    pub const SIZE_MEDIUM: &str = "size-72";
+    pub const OPEN_SETTINGS: &str = "open-settings";
     pub const IDLE_30S: &str = "idle-30";
     pub const IDLE_1M: &str = "idle-60";
     pub const IDLE_5M: &str = "idle-300";
@@ -124,6 +130,7 @@ pub fn init(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         settings.idle_timeout_secs.saturating_mul(1000),
         Ordering::Relaxed,
     );
+    SPRITE_SIZE_PX.store(u64::from(settings.size), Ordering::Relaxed);
 
     // ---- 【前序必修】鼠标穿透：透明窗口不再拦截桌面点击 ----
     if let Some(window) = app.get_webview_window("main") {
@@ -142,6 +149,31 @@ pub fn init(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // ---- 托盘构建 ----
     let shared: SharedSettings = Arc::new(Mutex::new(settings.clone()));
     build_tray(app.handle(), shared)?;
+
+    // ---- 尺寸实时预览：设置窗拖动滑条时只更新内存态，不落盘 ----
+    // 设置窗 emit("size-input") → 这里更新原子量（供 mouse_hook 紧贴定位）
+    // 并转发 settings-changed 给主窗口驱动 --sprite-size。持久化只在
+    // 松手 commit 时走 set_size 命令。
+    {
+        let handle = app.handle().clone();
+        app.listen_any("size-input", move |event| {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(event.payload()) else {
+                return;
+            };
+            if let Some(size) = v.get("size").and_then(|s| s.as_u64()) {
+                let size = (size as u32).clamp(settings::MIN_SIZE, settings::MAX_SIZE);
+                SPRITE_SIZE_PX.store(u64::from(size), Ordering::Relaxed);
+                let visible = current_visible(&handle);
+                if let Err(e) = handle.emit_to(
+                    "main",
+                    "settings-changed",
+                    serde_json::json!({ "size": size, "visible": visible }),
+                ) {
+                    eprintln!("[lzy-mouse] size-input relay failed: {e}");
+                }
+            }
+        });
+    }
 
     // ---- 启动公告：把完整设置发给前端 ----
     // listen() 在前端是 async 注册：setup 返回时多半还没就绪，
@@ -196,6 +228,28 @@ fn current_visible(app: &AppHandle<Wry>) -> bool {
         .unwrap_or(true)
 }
 
+/// 设置窗打开时读取当前尺寸（px）。
+#[tauri::command]
+pub fn get_size(app: AppHandle<Wry>) -> u32 {
+    lock_settings(&app.state::<TrayState>().settings).size
+}
+
+/// 设置窗「提交」尺寸：clamp → 存盘 → 更新原子量 → 广播。
+/// 与 size-input 的实时预览分离：只有这里会写 settings.json。
+#[tauri::command]
+pub fn set_size(app: AppHandle<Wry>, size: u32) {
+    let size = size.clamp(settings::MIN_SIZE, settings::MAX_SIZE);
+    let state = app.state::<TrayState>();
+    {
+        let mut s = lock_settings(&state.settings);
+        s.size = size;
+        s.save_or_log();
+    }
+    SPRITE_SIZE_PX.store(u64::from(size), Ordering::Relaxed);
+    broadcast(&app);
+    println!("[lzy-mouse] size set to {size}px");
+}
+
 // ---------------------------------------------------------------------------
 // 托盘构建
 // ---------------------------------------------------------------------------
@@ -210,8 +264,6 @@ fn build_tray(app: &AppHandle<Wry>, shared: SharedSettings) -> tauri::Result<()>
 
     let items = TrayMenuItems {
         toggle_visible: check(ids::TOGGLE_VISIBLE, "显示/隐藏", initial.visible)?,
-        size_small: check(ids::SIZE_SMALL, "小 (48px)", initial.size == 48)?,
-        size_medium: check(ids::SIZE_MEDIUM, "中 (72px)", initial.size == 72)?,
         idle_30: check(ids::IDLE_30S, "闲置小睡：30 秒", initial.idle_timeout_secs == 30)?,
         idle_60: check(ids::IDLE_1M, "闲置小睡：1 分钟", initial.idle_timeout_secs == 60)?,
         idle_300: check(ids::IDLE_5M, "闲置小睡：5 分钟", initial.idle_timeout_secs == 300)?,
@@ -220,6 +272,8 @@ fn build_tray(app: &AppHandle<Wry>, shared: SharedSettings) -> tauri::Result<()>
     };
     drop(initial); // MutexGuard 不能跨 run_main_thread 的阻塞点存活
 
+    let open_settings =
+        MenuItem::with_id(app, ids::OPEN_SETTINGS, "调整尺寸…", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, ids::QUIT, "退出", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
@@ -231,8 +285,7 @@ fn build_tray(app: &AppHandle<Wry>, shared: SharedSettings) -> tauri::Result<()>
         &[
             &items.toggle_visible,
             &sep1,
-            &items.size_small,
-            &items.size_medium,
+            &open_settings,
             &sep2,
             &items.idle_30,
             &items.idle_60,
@@ -247,8 +300,6 @@ fn build_tray(app: &AppHandle<Wry>, shared: SharedSettings) -> tauri::Result<()>
 
     let TrayMenuItems {
         toggle_visible,
-        size_small,
-        size_medium,
         idle_30,
         idle_60,
         idle_300,
@@ -258,8 +309,6 @@ fn build_tray(app: &AppHandle<Wry>, shared: SharedSettings) -> tauri::Result<()>
     app.manage(TrayState {
         settings: shared,
         toggle_visible,
-        size_small,
-        size_medium,
         idle_30,
         idle_60,
         idle_300,
@@ -286,32 +335,11 @@ fn build_tray(app: &AppHandle<Wry>, shared: SharedSettings) -> tauri::Result<()>
 struct TrayState {
     settings: SharedSettings,
     toggle_visible: CheckMenuItem<Wry>,
-    size_small: CheckMenuItem<Wry>,
-    size_medium: CheckMenuItem<Wry>,
     idle_30: CheckMenuItem<Wry>,
     idle_60: CheckMenuItem<Wry>,
     idle_300: CheckMenuItem<Wry>,
     idle_never: CheckMenuItem<Wry>,
     autostart: CheckMenuItem<Wry>,
-}
-
-impl TrayState {
-    fn set_checked_by_id(&self, id: &str, checked: bool) {
-        let result = match id {
-            ids::TOGGLE_VISIBLE => self.toggle_visible.set_checked(checked),
-            ids::SIZE_SMALL => self.size_small.set_checked(checked),
-            ids::SIZE_MEDIUM => self.size_medium.set_checked(checked),
-            ids::IDLE_30S => self.idle_30.set_checked(checked),
-            ids::IDLE_1M => self.idle_60.set_checked(checked),
-            ids::IDLE_5M => self.idle_300.set_checked(checked),
-            ids::IDLE_NEVER => self.idle_never.set_checked(checked),
-            ids::AUTOSTART => self.autostart.set_checked(checked),
-            _ => return,
-        };
-        if let Err(e) = result {
-            eprintln!("[lzy-mouse] set_checked({id}) failed: {e}");
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -328,22 +356,18 @@ fn handle_menu_event(app: &AppHandle<Wry>, id: &str) {
             state.toggle_visible.set_checked(next).ok();
             apply_visible(app, &state, next);
         }
-        ids::SIZE_SMALL | ids::SIZE_MEDIUM => {
-            let new_size: u32 = if id == ids::SIZE_SMALL { 48 } else { 72 };
-            {
-                let mut s = lock_settings(&state.settings);
-                if s.size != new_size {
-                    s.size = new_size;
-                } else {
-                    // 重复点同一档：只需复位勾选态（muda 点击会自行打勾）
-                    state.set_checked_by_id(ids::SIZE_SMALL, new_size == 48);
-                    state.set_checked_by_id(ids::SIZE_MEDIUM, new_size == 72);
-                    return;
+        ids::OPEN_SETTINGS => {
+            // 弹出设置小窗（托盘菜单放不下的空间留给滑条 + 数值输入）。
+            if let Some(w) = app.get_webview_window("settings") {
+                if let Err(e) = w.show() {
+                    eprintln!("[lzy-mouse] settings show failed: {e}");
                 }
+                if let Err(e) = w.set_focus() {
+                    eprintln!("[lzy-mouse] settings focus failed: {e}");
+                }
+            } else {
+                eprintln!("[lzy-mouse] settings window not found");
             }
-            state.size_small.set_checked(new_size == 48).ok();
-            state.size_medium.set_checked(new_size == 72).ok();
-            settings_save_and_broadcast(app, &state);
         }
         ids::IDLE_30S | ids::IDLE_1M | ids::IDLE_5M | ids::IDLE_NEVER => {
             let Some(secs) = IDLE_GROUP.iter().find(|(mid, _)| *mid == id).map(|(_, s)| *s)

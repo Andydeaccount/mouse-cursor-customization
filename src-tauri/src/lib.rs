@@ -13,6 +13,7 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
+        .invoke_handler(tauri::generate_handler![tray::get_size, tray::set_size])
         .setup(|app| {
             let handle = app.handle().clone();
 
@@ -30,8 +31,8 @@ pub fn run() {
                         let scale = monitor.scale_factor();
                         let mw = monitor.size().width as f64;
                         let mh = monitor.position().y as f64 + monitor.size().height as f64;
-                        let ww = window.outer_size().map(|s| s.width as f64).unwrap_or(160.0);
-                        let wh = window.outer_size().map(|s| s.height as f64).unwrap_or(160.0);
+                        let ww = window.outer_size().map(|s| s.width as f64).unwrap_or(260.0);
+                        let wh = window.outer_size().map(|s| s.height as f64).unwrap_or(260.0);
                         let x = ((mw - ww) / 2.0).round() as i32;
                         // 40% 高度处：不顶格也不沉底
                         let y = (monitor.position().y as f64 + (mh - monitor.position().y as f64) * 0.4 - wh / 2.0)

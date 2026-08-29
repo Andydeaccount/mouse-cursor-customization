@@ -33,9 +33,17 @@ const CURSOR_POLL_INTERVAL_MS: u64 = 33;
 /// macOS 占位 tick 线程的周期。
 #[cfg(target_os = "macos")]
 const TICK_INTERVAL_MS: u64 = 100;
-/// Q 版形象相对光标热点的偏移（物理像素）：右下角 (+16, +16)。
-const CURSOR_OFFSET_X: f64 = 16.0;
-const CURSOR_OFFSET_Y: f64 = 16.0;
+/// 「可见角色」到光标的固定距离（物理像素基准，运行时再乘缩放系数）。
+/// 图片在 256px 画布内的可见 bbox 顶边恒定约 5.9%（y0≈15/256），即图片上缘
+/// 到人头顶的透明 padding 是图片高度的固定比例。因此把人头顶钉在热点下方
+/// 一个固定距离，就能让「人到光标的距离」不随显示尺寸变化——修复「越大越远」。
+/// 形象显示尺寸由托盘当前值经 crate::tray::sprite_size_px() 提供。
+/// 人头顶到光标的竖直距离（px）。
+const SPRITE_HEAD_GAP_PX: f64 = 8.0;
+/// 图片左缘到光标的水平距离（px）。
+const SPRITE_SIDE_GAP_PX: f64 = 6.0;
+/// 图片上缘到人头顶的透明 padding 占图片高度的比例（256px 画布 y0≈15）。
+const HEAD_PAD_RATIO: f64 = 15.0 / 256.0;
 
 /// 看门狗检查周期（秒）。
 const WATCHDOG_INTERVAL_SECS: u64 = 30;
@@ -187,8 +195,48 @@ fn window_position_for(
     let ww = window.outer_size().map(|s| s.width as i32).unwrap_or(160);
     let wh = window.outer_size().map(|s| s.height as i32).unwrap_or(160);
 
-    let raw_x = x + CURSOR_OFFSET_X * scale;
-    let raw_y = y + CURSOR_OFFSET_Y * scale;
+    // ---- 固定「可见角色」距离 + 象限翻转 ----
+    // 设计目标：可见的 Q 版人到光标的距离恒定，不随显示尺寸变化。
+    //
+    // 为什么不能钉「图片边缘」：8 张图在 256px 画布内的可见 bbox 顶边都
+    // 恒定约 5.9%（y0≈15/256），即图片上缘到人头顶的透明 padding 是图片
+    // 高度的固定比例。钉图片上缘 → 图越大 padding 越大 → 人离光标越远
+    // （用户实测反馈）。改为钉「人头顶」：图片上缘放在人头顶上方一个图片
+    // 比例的位置，光标到人头顶保持恒定。
+    //
+    // 图片在窗口内按 --sprite-size 居中显示，所以：
+    //   窗口中心 = 图片中心 = (图片上缘 + sprite/2, 图片左缘 + sprite/2)。
+    // 竖直方向让「人头顶」位于热点下方 FIXED_HEAD_GAP：
+    //   图片上缘 = 热点 + FIXED_HEAD_GAP - HEAD_PAD·sprite
+    // 水平方向让「图片左缘」位于热点右侧 FIXED_SIDE_GAP（与尺寸无关），
+    // 空间不足时翻到热点左侧。
+    let sprite = crate::tray::sprite_size_px() as f64;
+    let scale_f = scale;
+    let sprite_phys = sprite * scale_f;
+
+    // 人头顶到光标热点的固定距离（物理 px），所有尺寸一致。
+    let head_gap = SPRITE_HEAD_GAP_PX * scale_f;
+    // 图片左缘到光标热点的固定距离（物理 px）。
+    let side_gap = SPRITE_SIDE_GAP_PX * scale_f;
+    // 图片上缘到人头顶的透明 padding 占图片高度的比例（256px 画布 y0≈15）。
+    let head_pad = HEAD_PAD_RATIO * sprite_phys;
+
+    // 图片可见框的上缘/左缘（物理坐标）。
+    let mut top = y + head_gap - head_pad;
+    let mut left = x + side_gap;
+
+    // 翻转 Y：下方放不下「人头顶 + 完整图片」就翻到热点上方（人头顶改贴在热点上方）。
+    if top + sprite_phys > mon_bottom as f64 - SPRITE_HEAD_GAP_PX * scale_f {
+        top = y - head_gap - (sprite_phys - head_pad);
+    }
+    // 翻转 X：右侧放不下就翻到热点左侧（图片右缘贴热点左侧固定距离）。
+    if left + sprite_phys > mon_right as f64 - SPRITE_SIDE_GAP_PX * scale_f {
+        left = x - side_gap - sprite_phys;
+    }
+
+    // 图片中心 = 窗口中心，反推窗口左上角。
+    let raw_x = left + sprite_phys / 2.0 - ww as f64 / 2.0;
+    let raw_y = top + sprite_phys / 2.0 - wh as f64 / 2.0;
 
     // clamp 目标窗口完整落在显示器内；窗口比显示器大时贴左上。
     let min_x = mon_left.min(mon_right - ww);

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>调整尺寸</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 16px;
+        font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+        display: flex;
+        gap: 16px;
+        align-items: center;
+        user-select: none;
+      }
+      #preview {
+        width: 132px;
+        height: 132px;
+        flex: none;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        /* 棋盘格底，预览透明 PNG 的轮廓 */
+        background-image:
+          linear-gradient(45deg, #80808022 25%, transparent 25%),
+          linear-gradient(-45deg, #80808022 25%, transparent 25%),
+          linear-gradient(45deg, transparent 75%, #80808022 75%),
+          linear-gradient(-45deg, transparent 75%, #80808022 75%);
+        background-size: 16px 16px;
+        background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+        border-radius: 8px;
+        overflow: hidden;
+      }
+      #preview img {
+        object-fit: contain;
+        /* 预览不超出预览盒：实际尺寸与盒尺寸取小 */
+        max-width: 100%;
+        max-height: 100%;
+      }
+      .controls {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        min-width: 0;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      input[type="range"] {
+        flex: 1;
+        min-width: 0;
+      }
+      input[type="number"] {
+        width: 72px;
+        padding: 4px 6px;
+      }
+      .unit {
+        font-size: 13px;
+        opacity: 0.7;
+      }
+      button {
+        align-self: flex-end;
+        padding: 5px 18px;
+      }
+    </style>
+    <script type="module" src="/src/settings.ts" defer></script>
+  </head>
+  <body>
+    <div id="preview"><img id="preview-img" alt="预览" draggable="false" /></div>
+    <div class="controls">
+      <div class="row">
+        <input id="size-range" type="range" min="48" max="216" step="1" />
+      </div>
+      <div class="row">
+        <input id="size-number" type="number" min="48" max="216" step="1" />
+        <span class="unit">px（48 – 216）</span>
+      </div>
+      <button id="close-btn" type="button">关闭</button>
+    </div>
+  </body>
+</html>
