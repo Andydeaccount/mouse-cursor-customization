@@ -1,17 +1,73 @@
 # LZY Mouse
 
 李泽言 Q 版形象实时跟随鼠标的桌面美化工具（Tauri v2 + vanilla-ts）。
-Windows 已实机验收；macOS 可编译运行，全局输入监听需授予「输入监控」权限（见下）。
+支持 **Windows** 与 **macOS**。
+
+> 个人自用项目，素材为 AI 生成的同人创作，非商业用途。
+
+## 八种鼠标状态
+
+Q 版形象会随你的鼠标行为实时切换，共 8 种状态：
+
+| 待机 Idle | 悬停可点击 | 悬停文本框 | 点击按住 |
+|:---:|:---:|:---:|:---:|
+| ![idle](src/assets/li-zeyan/idle.png) | ![hover_clickable](src/assets/li-zeyan/hover_clickable.png) | ![hover_text](src/assets/li-zeyan/hover_text.png) | ![press](src/assets/li-zeyan/press.png) |
+| 普通箭头光标时 | 悬停在链接/按钮上 | 悬停在文本输入框 | 按住鼠标不动 |
+
+| 拖拽 Drag | 忙碌 Busy | 快速滚动 | 闲置小睡 |
+|:---:|:---:|:---:|:---:|
+| ![drag](src/assets/li-zeyan/drag.png) | ![busy](src/assets/li-zeyan/busy.png) | ![scroll](src/assets/li-zeyan/scroll.png) | ![sleep](src/assets/li-zeyan/sleep.png) |
+| 按住并拖动 | 系统/应用加载中 | 快速滚轮 | 长时间无操作 |
+
+## Windows 与 macOS 的差别
+
+两个平台的「跟随、尺寸调节、托盘菜单、设置持久化」完全一致，差别集中在**状态触发**和**首次运行**：
+
+| 能力 | Windows | macOS |
+|------|:-------:|:-----:|
+| 待机 / 点击 / 拖拽 / 滚动 / 小睡（5 种输入驱动状态） | ✅ | ✅ |
+| 悬停可点击 / 悬停文本框 / 忙碌（3 种光标形状驱动状态） | ✅ | ❌ 暂未实现 |
+| 首次运行需要授权 | 不需要 | **需授「输入监控」权限**（否则不跟随） |
+| 未授权时的表现 | —— | 角色停在屏幕右下角待机，授权后自动开始跟随 |
+| 安装方式 | NSIS `.exe`，可选路径、自动建桌面快捷方式 | `.dmg`，拖入「应用程序」即可 |
+
+> **macOS 已知限制**：光标形状检测（悬停/忙碌三个状态）目前是占位实现，macOS 上不会触发；
+> 其余 5 种由按键/滚动/闲置驱动的状态正常。后续可补 `NSCursor` 检测。
+
+## 下载安装（给使用者）
+
+到 [**Releases**](https://github.com/Andydeaccount/mouse-cursor-customization/releases) 页下载对应平台的安装包：
+
+### Windows（`.exe`）
+1. 下载 `LZY Mouse_x.x.x_x64-setup.exe`，双击运行。
+2. 安装界面为简体中文，**安装路径可改**（默认装当前用户目录，无需管理员权限）。
+3. 安装完成后**自动创建桌面快捷方式**和开始菜单项。
+4. 首次运行若弹 SmartScreen「Windows 已保护你的电脑」（未签名所致），点「更多信息」→「仍要运行」。
+
+### macOS（`.dmg`）
+1. 下载 `.dmg`，双击挂载，把 App **拖进「应用程序」**文件夹。
+2. 首次打开：**右键 App → 打开**（未签名，绕过 Gatekeeper）。
+3. **授予「输入监控」权限**（否则角色停在右下角不跟随）：
+   - 右键菜单栏托盘图标 →「⚠ 去授权输入监控…」→ 跳到系统设置；
+   - 在「隐私与安全性 → 输入监控」里勾选本 App；
+   - **无需重启**，程序每秒检测一次，勾选后角色立即开始跟随。
 
 ## 功能
 
 - **零延迟跟随**：Q 版形象紧贴系统鼠标指针旁，可见角色到光标的距离固定（不随尺寸变化）。
-- **8 种状态自动切换**：待机、悬停可点击、悬停文本框、点击按住、拖拽、忙碌加载、快速滚动、闲置小睡。
+- **8 种状态自动切换**：见上方图鉴（macOS 暂缺 3 种光标形状驱动状态）。
 - **连续调尺寸**：托盘菜单「调整尺寸…」弹出设置小窗，滑条 48–216px 连续调节 + 数值精确输入，拖动实时预览、松手落盘。
 - **托盘菜单**：显示/隐藏 Q 版、调整尺寸、闲置进入小睡时长、开机自启、退出。
 - **设置持久化**：尺寸、显示开关、闲置时长、自启状态均自动保存。
 
-## 依赖
+---
+
+## 以下为开发者内容（自己编译）
+
+<details>
+<summary>点击展开：依赖 / 编译 / CI</summary>
+
+### 依赖
 
 | 平台 | 必需 |
 |------|------|
@@ -19,104 +75,41 @@ Windows 已实机验收；macOS 可编译运行，全局输入监听需授予「
 | macOS | Xcode 命令行工具：`xcode-select --install` |
 | Windows | 无需额外组件（Tauri 自动用 WebView2） |
 
-## 运行与构建
+### 运行与构建
 
 ```bash
-# 1. 克隆后安装前端依赖
-npm install
-
-# 2. 开发模式（热重载，适合看效果）
-npm run tauri dev
-
-# 3. 构建安装包
-npm run tauri build
-#   Windows → src-tauri/target/release/bundle/ 下的 .msi / .exe
-#   macOS   → src-tauri/target/release/bundle/ 下的 .app / .dmg
+npm install              # 安装前端依赖
+npm run tauri dev        # 开发模式（热重载）
+npm run tauri build      # 构建安装包 → src-tauri/target/release/bundle/
 ```
 
-## macOS 首次运行：授予「输入监控」权限
+### 通过 GitHub Actions 产出安装包
 
-Q 版形象要跟随系统鼠标，必须监听全局鼠标事件，这需要 macOS 的
-**输入监控（Input Monitoring）** 权限。**没有该权限时角色会停在屏幕右下角待机、不跟手**——
-这是预期行为，不是软件坏了。
-
-授权步骤（授权后**无需重启**，程序会自动开始跟随）：
-
-1. 启动 App。未授权时角色会停在屏幕右下角（待机状态）。
-2. 右键菜单栏托盘图标 → 点 **「⚠ 去授权输入监控…」**，会自动跳到
-   「系统设置 → 隐私与安全性 → 输入监控」。
-3. 在列表里勾选本 App（LZY Mouse）。
-4. 程序每秒检测一次权限，勾选后角色立即开始跟随鼠标。
-
-> 首次启动时系统也可能直接弹出授权框，点允许即可（等价于上面第 3 步）。
-
-### 未签名 App 的打开方式（Gatekeeper）
-
-从源码 `npm run tauri build` 或从 GitHub Release 下载的 `.dmg` **未做 Apple 开发者签名**，
-首次双击可能提示「无法验证开发者」。解决办法：
-
-- **右键** `.app` → **打开** → 在弹窗里再点 **打开**；或
-- `系统设置 → 隐私与安全性` → 找到被拦截的提示 → **仍要打开**。
-
-只需操作一次，之后正常双击即可。
-
-### macOS 已知限制
-
-光标形状检测（悬停可点击/悬停文本框/忙碌三个状态）目前是占位实现，macOS 上不会触发；
-其余由按键/滚动/闲置驱动的状态（按下/拖拽/滚动/小睡/待机）正常。后续可补 `NSCursor` 检测。
-
-## 通过 GitHub Actions 产出安装包
-
-仓库已配置 `.github/workflows/build-release.yml`：推到 `main` 或打 `v*` 标签时，
-云端同时构建 **macOS（.dmg）** 和 **Windows（NSIS .exe）** 两个安装包；
-打 `v*` 标签时还会自动建 Release 并把两个包都挂上去。
+`.github/workflows/build-release.yml`：推到 `main` 或打 `v*` 标签时，
+云端并行构建 **macOS（.dmg）** 和 **Windows（NSIS .exe）**；
+打 `v*` 标签时自动建 Release 并挂载两个安装包。
 
 ```bash
-git tag v0.1.1 && git push origin v0.1.1   # 触发 Release 构建
+git tag v0.1.2 && git push origin v0.1.2   # 触发 Release 构建
 ```
 
-朋友直接从 Releases 页下载对应平台的安装包即可，无需本地编译。
+### 投放素材
 
-### Windows 安装包（NSIS .exe）
-
-- 下载 `LZY Mouse_x.x.x_x64-setup.exe`，双击运行。
-- 安装界面为简体中文；**安装路径可改**（默认装到当前用户目录，无需管理员权限）。
-- 安装完成后**自动创建桌面快捷方式**和开始菜单项。
-- 首次运行可能弹 SmartScreen「Windows 已保护你的电脑」（未签名所致），
-  点「更多信息」→「仍要运行」即可。
-
-### macOS 安装包（.dmg）
-
-- 下载 `.dmg`，双击挂载，把 App **拖进「应用程序」**文件夹即可（macOS 无"安装位置/桌面快捷方式"概念）。
-- 首次打开：**右键 App → 打开**（未签名，绕过 Gatekeeper）。
-- 之后需授予「输入监控」权限，详见下文。
-
-## 投放素材
-
-程序读取的 8 张状态图路径为 `src/assets/li-zeyan/`：
+程序读取的 8 张状态图路径为 `src/assets/li-zeyan/`，把生成的 PNG 按下述文件名**同名覆盖**即可，HTML/CSS/逻辑零改动：
 
 ```
 src/assets/li-zeyan/
-├── idle.png
-├── hover_clickable.png
-├── hover_text.png
-├── press.png
-├── drag.png
-├── busy.png
-├── scroll.png
-└── sleep.png
+├── idle.png  hover_clickable.png  hover_text.png  press.png
+├── drag.png  busy.png             scroll.png      sleep.png
 ```
 
-投放方式：把生成的 PNG 按上述文件名**同名覆盖**即可，HTML/CSS/逻辑零改动。
-当前仓库已放入 256×256 RGBA PNG。
-
-## 项目结构
+### 项目结构
 
 ```
 lzy-mouse/
 ├── src-tauri/         # Rust 后端
 │   └── src/
-│       ├── mouse_hook.rs    # 全局鼠标钩子 + 光标检测 + 窗口同步 + macOS 权限降级
+│       ├── mouse_hook.rs    # 全局鼠标钩子 + 光标检测 + 异步窗口搬移 + macOS 权限降级
 │       ├── macos_perm.rs    # macOS「输入监控」权限检测/引导（仅 macOS 编译）
 │       ├── state_machine.rs # 状态机
 │       ├── settings.rs      # 设置持久化
@@ -126,8 +119,10 @@ lzy-mouse/
 │   ├── main.ts
 │   ├── settings.ts          # 设置小窗（滑条调尺寸）
 │   └── assets/li-zeyan/     # 8 张状态 PNG
-└── .github/workflows/       # macOS 云端打包流水线
+└── .github/workflows/       # 双平台云打包流水线
 ```
+
+</details>
 
 ## 许可
 
